@@ -71,17 +71,13 @@ export function candidateUrls(
     }
   }
 
-  if (reciter.serverUrl) {
-    const surahStr = String(chapterId).padStart(SURAH_WIDTH, '0');
-    const primaryBase = normalizeServerUrl(reciter.serverUrl);
-    const primaryUrl = `${primaryBase}${surahStr}.mp3`;
-    if (!urls.includes(primaryUrl)) {
-      urls.push(primaryUrl);
-    }
-  }
-
   if (!reciter.serverUrl) return urls;
   const surahStr = String(chapterId).padStart(SURAH_WIDTH, '0');
+  const primaryBase = normalizeServerUrl(reciter.serverUrl);
+  const primaryUrl = `${primaryBase}${surahStr}.mp3`;
+  if (!urls.includes(primaryUrl)) {
+    urls.push(primaryUrl);
+  }
 
   // Fallback mirrors
   if (Array.isArray(reciter.fallbackServerUrls)) {
@@ -94,11 +90,6 @@ export function candidateUrls(
         }
       }
     }
-  }
-
-  // If the server is an mp3quran CDN / server, provide alternate CDN mirror
-  if (primaryBase.includes('cdn.mp3quran.net/audio/')) {
-    // If it's cdn.mp3quran.net, the server mirror is already in fallbacks or can be fallback
   }
 
   return urls;
