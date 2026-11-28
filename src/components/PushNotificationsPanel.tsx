@@ -376,6 +376,56 @@ export function PushNotificationsPanel({
         </div>
       </div>
 
+      {/* Morning & Evening Azkar Daily Push Reminders */}
+      {onUpdateSettings && (
+        <div className="bg-[#061812]/80 border border-emerald-500/20 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <div className="text-xs font-bold text-white">Daily Morning &amp; Evening Azkar Reminders</div>
+            <p className="text-[11px] text-emerald-200/70 mt-0.5">
+              Receive a gentle phone notification 15 minutes after Fajr (Morning Adhkar) and 15 minutes after Asr (Evening Adhkar).
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateSettings({
+                  azkarReminders: {
+                    morning: settings.azkarReminders?.morning === false,
+                    evening: settings.azkarReminders?.evening !== false,
+                  },
+                })
+              }
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
+                settings.azkarReminders?.morning !== false
+                  ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                  : 'bg-slate-900/70 border-slate-700 text-slate-400'
+              }`}
+            >
+              Morning Azkar {settings.azkarReminders?.morning !== false ? 'ON' : 'OFF'}
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateSettings({
+                  azkarReminders: {
+                    morning: settings.azkarReminders?.morning !== false,
+                    evening: settings.azkarReminders?.evening === false,
+                  },
+                })
+              }
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
+                settings.azkarReminders?.evening !== false
+                  ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
+                  : 'bg-slate-900/70 border-slate-700 text-slate-400'
+              }`}
+            >
+              Evening Azkar {settings.azkarReminders?.evening !== false ? 'ON' : 'OFF'}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Clear Pre-Permission Explanation Card (User-Gesture Requirement) */}
       {showPermissionIntro && (
         <div

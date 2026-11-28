@@ -192,6 +192,8 @@ export interface PrayerSettings {
   prayerVolumes?: Record<string, number>;
   /** Per-prayer vibration toggle (default true for 5 daily prayers, false for sunrise) */
   prayerVibrate?: Record<string, boolean>;
+  /** Morning & Evening Azkar daily phone reminders */
+  azkarReminders?: { morning: boolean; evening: boolean };
   useFajrAdhan?: boolean;
   reminderMinutesBefore?: number;
   activeAdhanVoiceId?: string;
@@ -242,6 +244,10 @@ export const DEFAULT_PRAYER_SETTINGS: PrayerSettings = {
     asr: 1,
     maghrib: 1,
     isha: 1,
+  },
+  azkarReminders: {
+    morning: true,
+    evening: true,
   },
   prayerVibrate: {
     fajr: true,

@@ -21,8 +21,12 @@ import { LocationPermissionModal } from '../../components/LocationPermissionModa
 import {
   PRIVACY_POLICY_SECTIONS,
   getTimezoneOffsetInfo,
+  saveLocation,
   type CityPreset,
+  type UserLocation,
 } from '../../lib/location';
+import { appApi } from '../../lib/api';
+import { subscribeToPrayerPushNotifications } from '../../lib/pushNotifications';
 import {
   fetchActiveAdhanVoices,
   subscribeToAdhanVoices,
@@ -104,6 +108,10 @@ export function PrayerTimesView() {
             ...(DEFAULT_PRAYER_SETTINGS.prayerVibrate || {}),
             ...(parsed.prayerVibrate || {}),
           },
+          azkarReminders: {
+            ...(DEFAULT_PRAYER_SETTINGS.azkarReminders || { morning: true, evening: true }),
+            ...(parsed.azkarReminders || {}),
+          },
         };
       }
     } catch {
@@ -174,6 +182,52 @@ export function PrayerTimesView() {
     };
   }, [searchCityQuery, searchCities, searchCitiesGlobal]);
 
+  const hasHydratedCloudRef = React.useRef(false);
+
+  // Restore permanent Prayer Settings & Location from cloud account on login/mount
+  useEffect(() => {
+    if (!user) return;
+    let cancelled = false;
+    appApi<{ preferences: { prayerSettings?: Partial<PrayerSettings> | null; prayerLocation?: UserLocation | null } }>('/me/preferences')
+      .then((res) => {
+        if (cancelled || !res?.preferences) return;
+        const { prayerSettings, prayerLocation } = res.preferences;
+        if (prayerLocation && typeof prayerLocation.latitude === 'number' && typeof prayerLocation.longitude === 'number') {
+          const localRaw = localStorage.getItem('nooraya_location_v1');
+          const localParsed = localRaw ? JSON.parse(localRaw) : null;
+          const cloudTime = Number(prayerLocation.updatedAt || 0);
+          const localTime = Number(localParsed?.updatedAt || 0);
+          if (!localRaw || cloudTime > localTime) {
+            saveLocation(prayerLocation);
+          }
+        }
+        if (prayerSettings && typeof prayerSettings === 'object') {
+          const hasLocal = Boolean(localStorage.getItem('nooraya_prayer_settings'));
+          if (!hasLocal) {
+            setSettings((prev) => ({
+              ...prev,
+              ...prayerSettings,
+              adjustments: { ...prev.adjustments, ...(prayerSettings.adjustments || {}) },
+              prayerReminders: { ...prev.prayerReminders, ...(prayerSettings.prayerReminders || {}) },
+              prayerAdhanModes: { ...prev.prayerAdhanModes, ...(prayerSettings.prayerAdhanModes || {}) },
+              azkarReminders: {
+                morning: true,
+                evening: true,
+                ...(prayerSettings.azkarReminders || {}),
+              },
+            }));
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        hasHydratedCloudRef.current = true;
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid]);
+
   useEffect(() => {
     try {
       localStorage.setItem('nooraya_prayer_settings', JSON.stringify(settings));
@@ -181,7 +235,21 @@ export function PrayerTimesView() {
     } catch {
       // Ignored
     }
-  }, [settings]);
+
+    const timer = window.setTimeout(() => {
+      if (user && hasHydratedCloudRef.current) {
+        void appApi('/me/preferences', {
+          method: 'PUT',
+          body: { prayerSettings: settings, prayerLocation: location },
+        }).catch(() => {});
+      }
+      if (localStorage.getItem('nooraya_push_opted_in') === 'true') {
+        void subscribeToPrayerPushNotifications(location, settings).catch(() => {});
+      }
+    }, 600);
+
+    return () => window.clearTimeout(timer);
+  }, [settings, location, user]);
 
   useEffect(() => {
     const handleOnline = () => setIsOnline(true);

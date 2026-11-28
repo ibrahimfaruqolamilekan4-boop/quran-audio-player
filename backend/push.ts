@@ -100,6 +100,7 @@ export async function ensurePushTables() {
   await q(`ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS prayer_reminder_offsets JSONB NOT NULL DEFAULT '{}'::jsonb`).catch(() => {});
   await q(`ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS prayer_volumes JSONB NOT NULL DEFAULT '{}'::jsonb`).catch(() => {});
   await q(`ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS prayer_vibrate JSONB NOT NULL DEFAULT '{"fajr":true,"sunrise":false,"dhuhr":true,"asr":true,"maghrib":true,"isha":true}'::jsonb`).catch(() => {});
+  await q(`ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS azkar_reminders JSONB NOT NULL DEFAULT '{"morning":true,"evening":true}'::jsonb`).catch(() => {});
   await q(`ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS is_24_hour BOOLEAN NOT NULL DEFAULT false`).catch(() => {});
   await q(`ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS last_error TEXT`).catch(() => {});
 }
@@ -596,6 +597,86 @@ const handler: Handler = async (req, res) => {
           break;
         }
       }
+
+      // Morning & Evening Azkar reminders (15 min after Fajr & 15 min after Asr)
+      const azkarPrefs = sub.azkar_reminders || { morning: true, evening: true };
+      const azkarSlots = [
+        {
+          key: 'azkar_morning',
+          enabled: azkarPrefs.morning !== false,
+          baseTime: (schedule as any).fajr as Date,
+          offsetMin: 15,
+          title: `Morning Adhkar (أذكار الصباح) • ${sub.city_name}`,
+          body: 'Begin your day with remembrance, gratitude & protection. Tap to recite your Morning Azkar.',
+          url: '/dashboard/azkar?tab=morning',
+        },
+        {
+          key: 'azkar_evening',
+          enabled: azkarPrefs.evening !== false,
+          baseTime: (schedule as any).asr as Date,
+          offsetMin: 15,
+          title: `Evening Adhkar (أذكار المساء) • ${sub.city_name}`,
+          body: 'Time for your evening remembrance & peace before sunset. Tap to recite your Evening Azkar.',
+          url: '/dashboard/azkar?tab=evening',
+        },
+      ];
+
+      for (const slot of azkarSlots) {
+        if (!slot.enabled || !slot.baseTime || isNaN(slot.baseTime.getTime())) continue;
+        const targetMs = slot.baseTime.getTime() + slot.offsetMin * 60_000;
+        const diffMs = nowMs - targetMs;
+        if (diffMs < -30_000 || diffMs > 90_000) continue;
+
+        const fireKey = `${dateKey}:${slot.key}`;
+        const subId = String(sub.id || crypto.createHash('sha256').update(sub.endpoint).digest('hex').slice(0, 24));
+        let claimedSlot = true;
+        if (sb) {
+          try {
+            const { error: logErr } = await sb.from('push_delivery_logs').insert({
+              subscription_id: subId,
+              endpoint: sub.endpoint,
+              fire_key: fireKey,
+              prayer_key: slot.key,
+              scheduled_for: new Date(targetMs).toISOString(),
+              status: 'sending',
+            });
+            if (logErr && String(logErr.code || '').includes('23505')) claimedSlot = false;
+          } catch {}
+        } else {
+          try {
+            const ins = await q(
+              `INSERT INTO push_delivery_logs (id, subscription_id, endpoint, fire_key, prayer_key, scheduled_for, status)
+               VALUES ($1, $2, $3, $4, $5, $6, 'sending')
+               ON CONFLICT (subscription_id, fire_key) DO NOTHING
+               RETURNING id`,
+              [`plog_${crypto.randomBytes(8).toString('hex')}`, subId, sub.endpoint, fireKey, slot.key, new Date(targetMs).toISOString()]
+            );
+            if (ins.rows && ins.rows.length === 0) claimedSlot = false;
+          } catch {}
+        }
+        if (!claimedSlot) {
+          deduplicated++;
+          continue;
+        }
+
+        const pushRes = await sendWebPushNotification(sub, {
+          title: slot.title,
+          body: slot.body,
+          prayerKey: slot.key,
+          prayerNameEn: slot.key === 'azkar_morning' ? 'Morning Azkar' : 'Evening Azkar',
+          prayerNameAr: slot.key === 'azkar_morning' ? 'أذكار الصباح' : 'أذكار المساء',
+          prayerTimeIso: new Date(targetMs).toISOString(),
+          cityName: sub.city_name,
+          isAzkar: true,
+          vibrate: true,
+          url: slot.url,
+          tag: `azkar-${fireKey}`,
+          sentAt: now.toISOString(),
+        });
+        if (pushRes.ok) sent++;
+        else failed++;
+        break;
+      }
     }
 
     return sendJson(res, 200, {
@@ -680,6 +761,7 @@ const handler: Handler = async (req, res) => {
         maghrib: true,
         isha: true,
       },
+      azkar_reminders: body.azkarReminders || { morning: true, evening: true },
       is_24_hour: Boolean(body.is24Hour),
       reminder_minutes_before: Number(body.reminderMinutesBefore || 0),
       active_adhan_voice_id: String(body.activeAdhanVoiceId || 'nabawi-khashuqji'),
@@ -705,7 +787,7 @@ const handler: Handler = async (req, res) => {
            city_name, country, latitude, longitude, timezone,
            calculation_method, madhab, high_latitude_rule,
            adjustments, prayer_reminders, prayer_adhan_modes,
-           prayer_voices, prayer_reminder_offsets, prayer_volumes, prayer_vibrate, is_24_hour,
+           prayer_voices, prayer_reminder_offsets, prayer_volumes, prayer_vibrate, azkar_reminders, is_24_hour,
            reminder_minutes_before, active_adhan_voice_id, use_fajr_adhan,
            is_active, failure_count, created_at, updated_at
          )
@@ -714,8 +796,8 @@ const handler: Handler = async (req, res) => {
            $8, $9, $10, $11, $12,
            $13, $14, $15,
            $16::jsonb, $17::jsonb, $18::jsonb,
-           $19::jsonb, $20::jsonb, $21::jsonb, $22::jsonb, $23,
-           $24, $25, $26,
+           $19::jsonb, $20::jsonb, $21::jsonb, $22::jsonb, $23::jsonb, $24,
+           $25, $26, $27,
            true, 0, now(), now()
          )
          ON CONFLICT (endpoint) DO UPDATE SET
@@ -739,6 +821,7 @@ const handler: Handler = async (req, res) => {
            prayer_reminder_offsets = EXCLUDED.prayer_reminder_offsets,
            prayer_volumes = EXCLUDED.prayer_volumes,
            prayer_vibrate = EXCLUDED.prayer_vibrate,
+           azkar_reminders = EXCLUDED.azkar_reminders,
            is_24_hour = EXCLUDED.is_24_hour,
            reminder_minutes_before = EXCLUDED.reminder_minutes_before,
            active_adhan_voice_id = EXCLUDED.active_adhan_voice_id,
@@ -769,6 +852,7 @@ const handler: Handler = async (req, res) => {
           JSON.stringify(record.prayer_reminder_offsets),
           JSON.stringify(record.prayer_volumes),
           JSON.stringify(record.prayer_vibrate),
+          JSON.stringify(record.azkar_reminders),
           record.is_24_hour,
           record.reminder_minutes_before,
           record.active_adhan_voice_id,
@@ -1149,6 +1233,86 @@ const handler: Handler = async (req, res) => {
           }
           break;
         }
+      }
+
+      // Morning & Evening Azkar reminders (15 min after Fajr & 15 min after Asr)
+      const azkarPrefs = sub.azkar_reminders || { morning: true, evening: true };
+      const azkarSlots = [
+        {
+          key: 'azkar_morning',
+          enabled: azkarPrefs.morning !== false,
+          baseTime: (schedule as any).fajr as Date,
+          offsetMin: 15,
+          title: `Morning Adhkar (أذكار الصباح) • ${sub.city_name}`,
+          body: 'Begin your day with remembrance, gratitude & protection. Tap to recite your Morning Azkar.',
+          url: '/dashboard/azkar?tab=morning',
+        },
+        {
+          key: 'azkar_evening',
+          enabled: azkarPrefs.evening !== false,
+          baseTime: (schedule as any).asr as Date,
+          offsetMin: 15,
+          title: `Evening Adhkar (أذكار المساء) • ${sub.city_name}`,
+          body: 'Time for your evening remembrance & peace before sunset. Tap to recite your Evening Azkar.',
+          url: '/dashboard/azkar?tab=evening',
+        },
+      ];
+
+      for (const slot of azkarSlots) {
+        if (!slot.enabled || !slot.baseTime || isNaN(slot.baseTime.getTime())) continue;
+        const targetMs = slot.baseTime.getTime() + slot.offsetMin * 60_000;
+        const diffMs = nowMs - targetMs;
+        if (diffMs < -30_000 || diffMs > 90_000) continue;
+
+        const fireKey = `${dateKey}:${slot.key}`;
+        const subId = String(sub.id || crypto.createHash('sha256').update(sub.endpoint).digest('hex').slice(0, 24));
+        let claimedSlot = true;
+        if (sb) {
+          try {
+            const { error: logErr } = await sb.from('push_delivery_logs').insert({
+              subscription_id: subId,
+              endpoint: sub.endpoint,
+              fire_key: fireKey,
+              prayer_key: slot.key,
+              scheduled_for: new Date(targetMs).toISOString(),
+              status: 'sending',
+            });
+            if (logErr && String(logErr.code || '').includes('23505')) claimedSlot = false;
+          } catch {}
+        } else {
+          try {
+            const ins = await q(
+              `INSERT INTO push_delivery_logs (id, subscription_id, endpoint, fire_key, prayer_key, scheduled_for, status)
+               VALUES ($1, $2, $3, $4, $5, $6, 'sending')
+               ON CONFLICT (subscription_id, fire_key) DO NOTHING
+               RETURNING id`,
+              [`plog_${crypto.randomBytes(8).toString('hex')}`, subId, sub.endpoint, fireKey, slot.key, new Date(targetMs).toISOString()]
+            );
+            if (ins.rows && ins.rows.length === 0) claimedSlot = false;
+          } catch {}
+        }
+        if (!claimedSlot) {
+          deduplicated++;
+          continue;
+        }
+
+        const pushRes = await sendWebPushNotification(sub, {
+          title: slot.title,
+          body: slot.body,
+          prayerKey: slot.key,
+          prayerNameEn: slot.key === 'azkar_morning' ? 'Morning Azkar' : 'Evening Azkar',
+          prayerNameAr: slot.key === 'azkar_morning' ? 'أذكار الصباح' : 'أذكار المساء',
+          prayerTimeIso: new Date(targetMs).toISOString(),
+          cityName: sub.city_name,
+          isAzkar: true,
+          vibrate: true,
+          url: slot.url,
+          tag: `azkar-${fireKey}`,
+          sentAt: now.toISOString(),
+        });
+        if (pushRes.ok) sent++;
+        else failed++;
+        break;
       }
     }
 

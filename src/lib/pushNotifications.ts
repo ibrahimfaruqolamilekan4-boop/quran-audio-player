@@ -249,6 +249,7 @@ export async function subscribeToPrayerPushNotifications(
         prayerReminderOffsets: settings.prayerReminderOffsets || {},
         prayerVolumes: settings.prayerVolumes || {},
         prayerVibrate: settings.prayerVibrate || {},
+        azkarReminders: settings.azkarReminders || { morning: true, evening: true },
         is24Hour: Boolean(settings.is24Hour),
         reminderMinutesBefore: settings.reminderMinutesBefore || 0,
         activeAdhanVoiceId: settings.activeAdhanVoiceId,

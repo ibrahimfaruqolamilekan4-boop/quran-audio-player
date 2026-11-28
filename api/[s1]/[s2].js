@@ -2318,8 +2318,28 @@ init_lib();
 var DEFAULT_PREFERENCES = {
   theme: "midnight-scholar",
   activeBackgroundVideoId: null,
-  ambientVideoMapping: {}
+  ambientVideoMapping: {},
+  prayerSettings: null,
+  prayerLocation: null
 };
+async function ensurePrayerPrefColumns() {
+  await q(`ALTER TABLE user_preferences ADD COLUMN IF NOT EXISTS prayer_settings JSONB`).catch(() => {
+  });
+  await q(`ALTER TABLE user_preferences ADD COLUMN IF NOT EXISTS prayer_location JSONB`).catch(() => {
+  });
+}
+function parseJsonCol(raw) {
+  if (!raw) return null;
+  if (typeof raw === "object" && raw !== null) return raw;
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") return parsed;
+    } catch {
+    }
+  }
+  return null;
+}
 function parseMapping(raw) {
   if (!raw) return {};
   if (typeof raw === "object" && raw !== null) return raw;
@@ -2337,12 +2357,13 @@ var handler5 = async (req, res) => {
     const user = await requireAuth(req, res);
     if (!user) return;
     if (req.method === "GET") {
+      await ensurePrayerPrefColumns();
       let r;
       try {
         const { rows } = await q(
           `INSERT INTO user_preferences (user_uid) VALUES ($1)
            ON CONFLICT (user_uid) DO UPDATE SET user_uid = EXCLUDED.user_uid
-           RETURNING theme, active_background_video_id, ambient_video_mapping`,
+           RETURNING theme, active_background_video_id, ambient_video_mapping, prayer_settings, prayer_location`,
           [user.uid]
         );
         r = rows?.[0];
@@ -2350,7 +2371,7 @@ var handler5 = async (req, res) => {
         console.warn("Could not query user_preferences with INSERT RETURNING, trying SELECT:", dbErr);
         try {
           const { rows } = await q(
-            "SELECT theme, active_background_video_id, ambient_video_mapping FROM user_preferences WHERE user_uid = $1",
+            "SELECT theme, active_background_video_id, ambient_video_mapping, prayer_settings, prayer_location FROM user_preferences WHERE user_uid = $1",
             [user.uid]
           );
           r = rows?.[0];
@@ -2360,20 +2381,25 @@ var handler5 = async (req, res) => {
       const theme = r?.theme || DEFAULT_PREFERENCES.theme;
       const activeBackgroundVideoId = r?.active_background_video_id ?? DEFAULT_PREFERENCES.activeBackgroundVideoId;
       const ambientVideoMapping = parseMapping(r?.ambient_video_mapping);
+      const prayerSettings = parseJsonCol(r?.prayer_settings);
+      const prayerLocation = parseJsonCol(r?.prayer_location);
       return sendJson(res, 200, {
         preferences: {
           theme,
           activeBackgroundVideoId,
-          ambientVideoMapping
+          ambientVideoMapping,
+          prayerSettings,
+          prayerLocation
         }
       });
     }
     if (req.method === "PUT" || req.method === "POST") {
+      await ensurePrayerPrefColumns();
       const body = await readJson(req) || {};
       let base = {};
       try {
         const { rows: current } = await q(
-          "SELECT theme, active_background_video_id, ambient_video_mapping FROM user_preferences WHERE user_uid = $1",
+          "SELECT theme, active_background_video_id, ambient_video_mapping, prayer_settings, prayer_location FROM user_preferences WHERE user_uid = $1",
           [user.uid]
         );
         base = current?.[0] || {};
@@ -2382,16 +2408,27 @@ var handler5 = async (req, res) => {
       const theme = typeof body.theme === "string" ? body.theme : base.theme || DEFAULT_PREFERENCES.theme;
       const activeVideoId = "activeBackgroundVideoId" in body ? typeof body.activeBackgroundVideoId === "string" ? body.activeBackgroundVideoId : null : base.active_background_video_id ?? null;
       const mapping = "ambientVideoMapping" in body && typeof body.ambientVideoMapping === "object" && body.ambientVideoMapping ? body.ambientVideoMapping : parseMapping(base.ambient_video_mapping);
+      const prayerSettings = "prayerSettings" in body && typeof body.prayerSettings === "object" && body.prayerSettings ? body.prayerSettings : parseJsonCol(base.prayer_settings);
+      const prayerLocation = "prayerLocation" in body && typeof body.prayerLocation === "object" && body.prayerLocation ? body.prayerLocation : parseJsonCol(base.prayer_location);
       try {
         await q(
-          `INSERT INTO user_preferences (user_uid, theme, active_background_video_id, ambient_video_mapping, updated_at)
-           VALUES ($1, $2, $3, $4, now())
+          `INSERT INTO user_preferences (user_uid, theme, active_background_video_id, ambient_video_mapping, prayer_settings, prayer_location, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, now())
            ON CONFLICT (user_uid)
            DO UPDATE SET theme = EXCLUDED.theme,
                          active_background_video_id = EXCLUDED.active_background_video_id,
                          ambient_video_mapping = EXCLUDED.ambient_video_mapping,
+                         prayer_settings = EXCLUDED.prayer_settings,
+                         prayer_location = EXCLUDED.prayer_location,
                          updated_at = now()`,
-          [user.uid, theme, activeVideoId, JSON.stringify(mapping)]
+          [
+            user.uid,
+            theme,
+            activeVideoId,
+            JSON.stringify(mapping),
+            prayerSettings ? JSON.stringify(prayerSettings) : null,
+            prayerLocation ? JSON.stringify(prayerLocation) : null
+          ]
         );
       } catch (saveErr) {
         console.warn("Failed to persist preferences to db:", saveErr);
@@ -2404,10 +2441,13 @@ var handler5 = async (req, res) => {
         }
       }
       return sendJson(res, 200, {
+        ok: true,
         preferences: {
           theme,
           activeBackgroundVideoId: activeVideoId,
-          ambientVideoMapping: mapping
+          ambientVideoMapping: mapping,
+          prayerSettings,
+          prayerLocation
         }
       });
     }
@@ -6047,6 +6087,8 @@ async function ensurePushTables() {
   });
   await q(`ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS prayer_vibrate JSONB NOT NULL DEFAULT '{"fajr":true,"sunrise":false,"dhuhr":true,"asr":true,"maghrib":true,"isha":true}'::jsonb`).catch(() => {
   });
+  await q(`ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS azkar_reminders JSONB NOT NULL DEFAULT '{"morning":true,"evening":true}'::jsonb`).catch(() => {
+  });
   await q(`ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS is_24_hour BOOLEAN NOT NULL DEFAULT false`).catch(() => {
   });
   await q(`ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS last_error TEXT`).catch(() => {
@@ -6185,7 +6227,7 @@ function formatTimeInTimezone(date, timezone = "UTC", is24Hour = false) {
 function shouldRetryPushStatus(status) {
   return status === 429 || status === 408 || status >= 500 || status === 0;
 }
-async function sendWebPushNotification(sub, payloadObj, options) {
+async function sendWebPushNotification(sub2, payloadObj, options) {
   const maxAttempts = Math.max(1, Math.min(3, options?.maxAttempts ?? 3));
   const ttlSeconds = Math.max(60, Math.min(3600, options?.ttlSeconds ?? PUSH_DEFAULT_TTL_SECONDS));
   const baseRetryDelayMs = options?.retryDelayMs ?? 400;
@@ -6199,9 +6241,9 @@ async function sendWebPushNotification(sub, payloadObj, options) {
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       const vapid = await getVapidKeys();
-      const { authorization } = createVapidAuthHeader(sub.endpoint, vapid);
-      const bodyBuffer = encryptWebPushPayload(JSON.stringify(payloadObj), sub.p256dh, sub.auth);
-      const res = await fetch(sub.endpoint, {
+      const { authorization } = createVapidAuthHeader(sub2.endpoint, vapid);
+      const bodyBuffer = encryptWebPushPayload(JSON.stringify(payloadObj), sub2.p256dh, sub2.auth);
+      const res = await fetch(sub2.endpoint, {
         method: "POST",
         headers: {
           Authorization: authorization,
@@ -6305,16 +6347,16 @@ function resolveCalendarDateInTz(date, timezone) {
   }
   return date;
 }
-function computeSubscriberPrayerSchedule(sub, now) {
-  const coords = new Coordinates(Number(sub.latitude || 21.4225), Number(sub.longitude || 39.8262));
+function computeSubscriberPrayerSchedule(sub2, now) {
+  const coords = new Coordinates(Number(sub2.latitude || 21.4225), Number(sub2.longitude || 39.8262));
   const params = getCalculationParamsServer(
-    sub.calculation_method || "UmmAlQura",
-    sub.madhab || "shafi",
-    sub.high_latitude_rule || "MiddleOfTheNight"
+    sub2.calculation_method || "UmmAlQura",
+    sub2.madhab || "shafi",
+    sub2.high_latitude_rule || "MiddleOfTheNight"
   );
-  const calDate = resolveCalendarDateInTz(now, sub.timezone || "Asia/Riyadh");
+  const calDate = resolveCalendarDateInTz(now, sub2.timezone || "Asia/Riyadh");
   const pt = new PrayerTimes(coords, calDate, params);
-  const adj = typeof sub.adjustments === "object" && sub.adjustments ? sub.adjustments : {};
+  const adj = typeof sub2.adjustments === "object" && sub2.adjustments ? sub2.adjustments : {};
   const applyAdj = (d, mins = 0) => new Date(d.getTime() + Number(mins || 0) * 6e4);
   return {
     fajr: applyAdj(pt.fajr, adj.fajr),
@@ -6428,6 +6470,83 @@ var handler28 = async (req, res) => {
           break;
         }
       }
+      const azkarPrefs = sub.azkar_reminders || { morning: true, evening: true };
+      const azkarSlots = [
+        {
+          key: "azkar_morning",
+          enabled: azkarPrefs.morning !== false,
+          baseTime: schedule.fajr,
+          offsetMin: 15,
+          title: `Morning Adhkar (\u0623\u0630\u0643\u0627\u0631 \u0627\u0644\u0635\u0628\u0627\u062D) \u2022 ${sub.city_name}`,
+          body: "Begin your day with remembrance, gratitude & protection. Tap to recite your Morning Azkar.",
+          url: "/dashboard/azkar?tab=morning"
+        },
+        {
+          key: "azkar_evening",
+          enabled: azkarPrefs.evening !== false,
+          baseTime: schedule.asr,
+          offsetMin: 15,
+          title: `Evening Adhkar (\u0623\u0630\u0643\u0627\u0631 \u0627\u0644\u0645\u0633\u0627\u0621) \u2022 ${sub.city_name}`,
+          body: "Time for your evening remembrance & peace before sunset. Tap to recite your Evening Azkar.",
+          url: "/dashboard/azkar?tab=evening"
+        }
+      ];
+      for (const slot of azkarSlots) {
+        if (!slot.enabled || !slot.baseTime || isNaN(slot.baseTime.getTime())) continue;
+        const targetMs = slot.baseTime.getTime() + slot.offsetMin * 6e4;
+        const diffMs = nowMs - targetMs;
+        if (diffMs < -3e4 || diffMs > 9e4) continue;
+        const fireKey = `${dateKey}:${slot.key}`;
+        const subId = String(sub.id || crypto6.createHash("sha256").update(sub.endpoint).digest("hex").slice(0, 24));
+        let claimedSlot = true;
+        if (sb) {
+          try {
+            const { error: logErr } = await sb.from("push_delivery_logs").insert({
+              subscription_id: subId,
+              endpoint: sub.endpoint,
+              fire_key: fireKey,
+              prayer_key: slot.key,
+              scheduled_for: new Date(targetMs).toISOString(),
+              status: "sending"
+            });
+            if (logErr && String(logErr.code || "").includes("23505")) claimedSlot = false;
+          } catch {
+          }
+        } else {
+          try {
+            const ins = await q(
+              `INSERT INTO push_delivery_logs (id, subscription_id, endpoint, fire_key, prayer_key, scheduled_for, status)
+               VALUES ($1, $2, $3, $4, $5, $6, 'sending')
+               ON CONFLICT (subscription_id, fire_key) DO NOTHING
+               RETURNING id`,
+              [`plog_${crypto6.randomBytes(8).toString("hex")}`, subId, sub.endpoint, fireKey, slot.key, new Date(targetMs).toISOString()]
+            );
+            if (ins.rows && ins.rows.length === 0) claimedSlot = false;
+          } catch {
+          }
+        }
+        if (!claimedSlot) {
+          deduplicated++;
+          continue;
+        }
+        const pushRes = await sendWebPushNotification(sub, {
+          title: slot.title,
+          body: slot.body,
+          prayerKey: slot.key,
+          prayerNameEn: slot.key === "azkar_morning" ? "Morning Azkar" : "Evening Azkar",
+          prayerNameAr: slot.key === "azkar_morning" ? "\u0623\u0630\u0643\u0627\u0631 \u0627\u0644\u0635\u0628\u0627\u062D" : "\u0623\u0630\u0643\u0627\u0631 \u0627\u0644\u0645\u0633\u0627\u0621",
+          prayerTimeIso: new Date(targetMs).toISOString(),
+          cityName: sub.city_name,
+          isAzkar: true,
+          vibrate: true,
+          url: slot.url,
+          tag: `azkar-${fireKey}`,
+          sentAt: now.toISOString()
+        });
+        if (pushRes.ok) sent++;
+        else failed++;
+        break;
+      }
     }
     return sendJson(res, 200, {
       vapidPublicKeyReady: Boolean(vapid.publicKey),
@@ -6451,10 +6570,10 @@ var handler28 = async (req, res) => {
   }
   if (req.method === "POST" && pathname === "/api/push/subscribe") {
     const body = await readJson(req);
-    const sub = body.subscription || {};
-    const endpoint = String(sub.endpoint || body.endpoint || "").trim();
-    const p256dh = String(sub.keys?.p256dh || body.p256dh || "").trim();
-    const auth = String(sub.keys?.auth || body.auth || "").trim();
+    const sub2 = body.subscription || {};
+    const endpoint = String(sub2.endpoint || body.endpoint || "").trim();
+    const p256dh = String(sub2.keys?.p256dh || body.p256dh || "").trim();
+    const auth = String(sub2.keys?.auth || body.auth || "").trim();
     if (!endpoint || !p256dh || !auth) {
       return sendJson(res, 400, { error: "Valid PushSubscription (endpoint, p256dh, auth) is required." });
     }
@@ -6504,6 +6623,7 @@ var handler28 = async (req, res) => {
         maghrib: true,
         isha: true
       },
+      azkar_reminders: body.azkarReminders || { morning: true, evening: true },
       is_24_hour: Boolean(body.is24Hour),
       reminder_minutes_before: Number(body.reminderMinutesBefore || 0),
       active_adhan_voice_id: String(body.activeAdhanVoiceId || "nabawi-khashuqji"),
@@ -6527,7 +6647,7 @@ var handler28 = async (req, res) => {
            city_name, country, latitude, longitude, timezone,
            calculation_method, madhab, high_latitude_rule,
            adjustments, prayer_reminders, prayer_adhan_modes,
-           prayer_voices, prayer_reminder_offsets, prayer_volumes, prayer_vibrate, is_24_hour,
+           prayer_voices, prayer_reminder_offsets, prayer_volumes, prayer_vibrate, azkar_reminders, is_24_hour,
            reminder_minutes_before, active_adhan_voice_id, use_fajr_adhan,
            is_active, failure_count, created_at, updated_at
          )
@@ -6536,8 +6656,8 @@ var handler28 = async (req, res) => {
            $8, $9, $10, $11, $12,
            $13, $14, $15,
            $16::jsonb, $17::jsonb, $18::jsonb,
-           $19::jsonb, $20::jsonb, $21::jsonb, $22::jsonb, $23,
-           $24, $25, $26,
+           $19::jsonb, $20::jsonb, $21::jsonb, $22::jsonb, $23::jsonb, $24,
+           $25, $26, $27,
            true, 0, now(), now()
          )
          ON CONFLICT (endpoint) DO UPDATE SET
@@ -6561,6 +6681,7 @@ var handler28 = async (req, res) => {
            prayer_reminder_offsets = EXCLUDED.prayer_reminder_offsets,
            prayer_volumes = EXCLUDED.prayer_volumes,
            prayer_vibrate = EXCLUDED.prayer_vibrate,
+           azkar_reminders = EXCLUDED.azkar_reminders,
            is_24_hour = EXCLUDED.is_24_hour,
            reminder_minutes_before = EXCLUDED.reminder_minutes_before,
            active_adhan_voice_id = EXCLUDED.active_adhan_voice_id,
@@ -6591,6 +6712,7 @@ var handler28 = async (req, res) => {
           JSON.stringify(record.prayer_reminder_offsets),
           JSON.stringify(record.prayer_volumes),
           JSON.stringify(record.prayer_vibrate),
+          JSON.stringify(record.azkar_reminders),
           record.is_24_hour,
           record.reminder_minutes_before,
           record.active_adhan_voice_id,
@@ -6635,10 +6757,10 @@ var handler28 = async (req, res) => {
   }
   if (req.method === "POST" && pathname === "/api/push/test") {
     const body = await readJson(req);
-    const sub = body.subscription || {};
-    const endpoint = String(sub.endpoint || body.endpoint || "").trim();
-    let p256dh = String(sub.keys?.p256dh || body.p256dh || "").trim();
-    let auth = String(sub.keys?.auth || body.auth || "").trim();
+    const sub2 = body.subscription || {};
+    const endpoint = String(sub2.endpoint || body.endpoint || "").trim();
+    let p256dh = String(sub2.keys?.p256dh || body.p256dh || "").trim();
+    let auth = String(sub2.keys?.auth || body.auth || "").trim();
     const cityName = String(body.cityName || "your city");
     const delaySeconds = Math.max(0, Math.min(15, Math.floor(Number(body.delaySeconds || 0))));
     const simulateLate = Boolean(body.simulateLate);
@@ -6769,24 +6891,24 @@ var handler28 = async (req, res) => {
       }
     }
     const now = /* @__PURE__ */ new Date();
-    const nowMs = now.getTime();
+    const nowMs2 = now.getTime();
     let checked = 0;
-    let sent = 0;
-    let deduplicated = 0;
-    let failed = 0;
+    let sent2 = 0;
+    let deduplicated2 = 0;
+    let failed2 = 0;
     let expiredDeactivated = 0;
-    for (const sub of byEndpoint.values()) {
+    for (const sub2 of byEndpoint.values()) {
       checked++;
-      const schedule = computeSubscriberPrayerSchedule(sub, now);
-      const reminders = sub.prayer_reminders || {};
-      const perPrayerOffsets = sub.prayer_reminder_offsets || {};
-      const perPrayerVibrate = sub.prayer_vibrate || {};
-      const defaultMinsBefore = Number(sub.reminder_minutes_before || 0);
-      const timezone = sub.timezone || "Asia/Riyadh";
-      const is24Hour = Boolean(sub.is_24_hour);
-      let dateKey = now.toISOString().slice(0, 10);
+      const schedule = computeSubscriberPrayerSchedule(sub2, now);
+      const reminders = sub2.prayer_reminders || {};
+      const perPrayerOffsets = sub2.prayer_reminder_offsets || {};
+      const perPrayerVibrate = sub2.prayer_vibrate || {};
+      const defaultMinsBefore = Number(sub2.reminder_minutes_before || 0);
+      const timezone = sub2.timezone || "Asia/Riyadh";
+      const is24Hour = Boolean(sub2.is_24_hour);
+      let dateKey2 = now.toISOString().slice(0, 10);
       try {
-        dateKey = new Intl.DateTimeFormat("en-CA", {
+        dateKey2 = new Intl.DateTimeFormat("en-CA", {
           timeZone: timezone,
           year: "numeric",
           month: "2-digit",
@@ -6801,20 +6923,20 @@ var handler28 = async (req, res) => {
         const minsBefore = typeof perPrayerOffsets[key] === "number" && !Number.isNaN(perPrayerOffsets[key]) ? Number(perPrayerOffsets[key]) : defaultMinsBefore;
         const offsetMs = minsBefore * 6e4;
         const targetMs = pTime.getTime() - offsetMs;
-        const diffMs = nowMs - targetMs;
+        const diffMs = nowMs2 - targetMs;
         if (diffMs >= -3e4 && diffMs <= 9e4) {
-          const fireKey = `${dateKey}:${key}:${minsBefore}`;
-          if (sub.last_sent_prayer_key === fireKey) {
-            deduplicated++;
+          const fireKey = `${dateKey2}:${key}:${minsBefore}`;
+          if (sub2.last_sent_prayer_key === fireKey) {
+            deduplicated2++;
             continue;
           }
           let claimedSlot = true;
-          const subId = String(sub.id || crypto6.createHash("sha256").update(sub.endpoint).digest("hex").slice(0, 24));
+          const subId = String(sub2.id || crypto6.createHash("sha256").update(sub2.endpoint).digest("hex").slice(0, 24));
           if (sb) {
             try {
               const { error: logErr } = await sb.from("push_delivery_logs").insert({
                 subscription_id: subId,
-                endpoint: sub.endpoint,
+                endpoint: sub2.endpoint,
                 fire_key: fireKey,
                 prayer_key: key,
                 scheduled_for: pTime.toISOString(),
@@ -6832,7 +6954,7 @@ var handler28 = async (req, res) => {
                  VALUES ($1, $2, $3, $4, $5, $6, 'sending')
                  ON CONFLICT (subscription_id, fire_key) DO NOTHING
                  RETURNING id`,
-                [`plog_${crypto6.randomBytes(8).toString("hex")}`, subId, sub.endpoint, fireKey, key, pTime.toISOString()]
+                [`plog_${crypto6.randomBytes(8).toString("hex")}`, subId, sub2.endpoint, fireKey, key, pTime.toISOString()]
               );
               if (ins.rows && ins.rows.length === 0) {
                 claimedSlot = false;
@@ -6841,15 +6963,15 @@ var handler28 = async (req, res) => {
             }
           }
           if (!claimedSlot) {
-            deduplicated++;
+            deduplicated2++;
             continue;
           }
           const label = PRAYER_LABELS[key];
           const prayerTimeFormatted = formatTimeInTimezone(pTime, timezone, is24Hour);
           const vibrateEnabled = perPrayerVibrate[key] !== false;
-          const title = minsBefore > 0 ? `${label.english} (${label.arabic}) in ${minsBefore} min \u2022 ${sub.city_name}` : `It is time for ${label.english} (${label.arabic}) \u2022 ${sub.city_name}`;
+          const title = minsBefore > 0 ? `${label.english} (${label.arabic}) in ${minsBefore} min \u2022 ${sub2.city_name}` : `It is time for ${label.english} (${label.arabic}) \u2022 ${sub2.city_name}`;
           const bodyText = key === "fajr" ? `${prayerTimeFormatted} \u2022 As-salatu khayrun min an-nawm (\u0627\u0644\u0635\u0644\u0627\u0629 \u062E\u064A\u0631 \u0645\u0646 \u0627\u0644\u0646\u0648\u0645) \u2014 Tap to listen to the Fajr Adhan.` : `${prayerTimeFormatted} \u2022 Hayya \u2019ala-s-Salah (\u062D\u064A \u0639\u0644\u0649 \u0627\u0644\u0635\u0644\u0627\u0629) \u2014 Tap to open Nooraya and listen to the Adhan.`;
-          const pushRes = await sendWebPushNotification(sub, {
+          const pushRes = await sendWebPushNotification(sub2, {
             title,
             body: bodyText,
             prayerKey: key,
@@ -6858,19 +6980,19 @@ var handler28 = async (req, res) => {
             prayerTimeIso: pTime.toISOString(),
             prayerTimeFormatted,
             lateThresholdMs: LATE_DELIVERY_THRESHOLD_MS,
-            cityName: sub.city_name,
+            cityName: sub2.city_name,
             vibrate: vibrateEnabled,
             isTest: false,
             url: `/dashboard/prayer-times?playAdhan=${key}&prayerTime=${encodeURIComponent(prayerTimeFormatted)}`,
             tag: `adhan-${fireKey}`,
             sentAt: now.toISOString()
           });
-          const nextFailureCount = pushRes.ok ? 0 : Number(sub.failure_count || 0) + 1;
+          const nextFailureCount = pushRes.ok ? 0 : Number(sub2.failure_count || 0) + 1;
           const shouldDeactivate = pushRes.expired || nextFailureCount >= MAX_CONSECUTIVE_PUSH_FAILURES;
           if (pushRes.ok) {
-            sent++;
+            sent2++;
           } else {
-            failed++;
+            failed2++;
           }
           if (shouldDeactivate) {
             expiredDeactivated++;
@@ -6886,7 +7008,7 @@ var handler28 = async (req, res) => {
                  is_active = CASE WHEN $4 THEN false ELSE is_active END,
                  updated_at = now()
              WHERE endpoint = $1`,
-            [sub.endpoint, fireKey, statusLabel, shouldDeactivate, pushRes.ok, pushRes.error || null, nextFailureCount]
+            [sub2.endpoint, fireKey, statusLabel, shouldDeactivate, pushRes.ok, pushRes.error || null, nextFailureCount]
           ).catch(() => {
           });
           await q(
@@ -6906,7 +7028,7 @@ var handler28 = async (req, res) => {
                 failure_count: nextFailureCount,
                 ...shouldDeactivate ? { is_active: false } : {},
                 updated_at: now.toISOString()
-              }).eq("endpoint", sub.endpoint);
+              }).eq("endpoint", sub2.endpoint);
               await sb.from("push_delivery_logs").update({
                 status: statusLabel,
                 http_status: pushRes.status,
@@ -6919,13 +7041,90 @@ var handler28 = async (req, res) => {
           break;
         }
       }
+      const azkarPrefs = sub2.azkar_reminders || { morning: true, evening: true };
+      const azkarSlots = [
+        {
+          key: "azkar_morning",
+          enabled: azkarPrefs.morning !== false,
+          baseTime: schedule.fajr,
+          offsetMin: 15,
+          title: `Morning Adhkar (\u0623\u0630\u0643\u0627\u0631 \u0627\u0644\u0635\u0628\u0627\u062D) \u2022 ${sub2.city_name}`,
+          body: "Begin your day with remembrance, gratitude & protection. Tap to recite your Morning Azkar.",
+          url: "/dashboard/azkar?tab=morning"
+        },
+        {
+          key: "azkar_evening",
+          enabled: azkarPrefs.evening !== false,
+          baseTime: schedule.asr,
+          offsetMin: 15,
+          title: `Evening Adhkar (\u0623\u0630\u0643\u0627\u0631 \u0627\u0644\u0645\u0633\u0627\u0621) \u2022 ${sub2.city_name}`,
+          body: "Time for your evening remembrance & peace before sunset. Tap to recite your Evening Azkar.",
+          url: "/dashboard/azkar?tab=evening"
+        }
+      ];
+      for (const slot of azkarSlots) {
+        if (!slot.enabled || !slot.baseTime || isNaN(slot.baseTime.getTime())) continue;
+        const targetMs = slot.baseTime.getTime() + slot.offsetMin * 6e4;
+        const diffMs = nowMs2 - targetMs;
+        if (diffMs < -3e4 || diffMs > 9e4) continue;
+        const fireKey = `${dateKey2}:${slot.key}`;
+        const subId = String(sub2.id || crypto6.createHash("sha256").update(sub2.endpoint).digest("hex").slice(0, 24));
+        let claimedSlot = true;
+        if (sb) {
+          try {
+            const { error: logErr } = await sb.from("push_delivery_logs").insert({
+              subscription_id: subId,
+              endpoint: sub2.endpoint,
+              fire_key: fireKey,
+              prayer_key: slot.key,
+              scheduled_for: new Date(targetMs).toISOString(),
+              status: "sending"
+            });
+            if (logErr && String(logErr.code || "").includes("23505")) claimedSlot = false;
+          } catch {
+          }
+        } else {
+          try {
+            const ins = await q(
+              `INSERT INTO push_delivery_logs (id, subscription_id, endpoint, fire_key, prayer_key, scheduled_for, status)
+               VALUES ($1, $2, $3, $4, $5, $6, 'sending')
+               ON CONFLICT (subscription_id, fire_key) DO NOTHING
+               RETURNING id`,
+              [`plog_${crypto6.randomBytes(8).toString("hex")}`, subId, sub2.endpoint, fireKey, slot.key, new Date(targetMs).toISOString()]
+            );
+            if (ins.rows && ins.rows.length === 0) claimedSlot = false;
+          } catch {
+          }
+        }
+        if (!claimedSlot) {
+          deduplicated2++;
+          continue;
+        }
+        const pushRes = await sendWebPushNotification(sub2, {
+          title: slot.title,
+          body: slot.body,
+          prayerKey: slot.key,
+          prayerNameEn: slot.key === "azkar_morning" ? "Morning Azkar" : "Evening Azkar",
+          prayerNameAr: slot.key === "azkar_morning" ? "\u0623\u0630\u0643\u0627\u0631 \u0627\u0644\u0635\u0628\u0627\u062D" : "\u0623\u0630\u0643\u0627\u0631 \u0627\u0644\u0645\u0633\u0627\u0621",
+          prayerTimeIso: new Date(targetMs).toISOString(),
+          cityName: sub2.city_name,
+          isAzkar: true,
+          vibrate: true,
+          url: slot.url,
+          tag: `azkar-${fireKey}`,
+          sentAt: now.toISOString()
+        });
+        if (pushRes.ok) sent2++;
+        else failed2++;
+        break;
+      }
     }
     return sendJson(res, 200, {
       ok: true,
       checked,
-      sent,
-      deduplicated,
-      failed,
+      sent: sent2,
+      deduplicated: deduplicated2,
+      failed: failed2,
       expiredDeactivated,
       dispatchedAt: now.toISOString()
     });

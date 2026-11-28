@@ -192,14 +192,16 @@ self.addEventListener('push', (event) => {
     const prayerTimeFormatted = (payload && payload.prayerTimeFormatted) || '';
     const lateThresholdMs = (payload && payload.lateThresholdMs) || 10 * 60 * 1000;
     const isTest = Boolean(payload && payload.isTest);
+    const isAzkar = Boolean(payload && payload.isAzkar);
     const scheduledMs = prayerTimeIso ? Date.parse(prayerTimeIso) : NaN;
     const delayMs = !Number.isNaN(scheduledMs) ? receivedAtMs - scheduledMs : 0;
 
     // Late delivery check: if the phone was offline and the push arrives late (>10 min after prayer time),
     // show the true prayer time ("Dhuhr was at 12:35") and NEVER auto-play the Adhan late.
     const isLate =
-      Boolean(payload && payload.simulateLate) ||
-      (!isTest && !Number.isNaN(scheduledMs) && delayMs > lateThresholdMs);
+      !isAzkar &&
+      (Boolean(payload && payload.simulateLate) ||
+        (!isTest && !Number.isNaN(scheduledMs) && delayMs > lateThresholdMs));
 
     let title = (payload && payload.title) || 'Hayya ’ala-s-Salah • Prayer Time';
     let body =
