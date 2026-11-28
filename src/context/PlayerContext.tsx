@@ -33,6 +33,7 @@ import { ALL_SURAHS } from '../lib/surahs';
 import { getOfflineAudioUrl } from '../lib/offlineManager';
 import { recordDiagEvent } from '../lib/prodDiagnostics';
 import { isFeatureEnabled } from '../lib/featureFlags';
+import { useMediaSessionSync } from '../hooks/useMediaSessionSync';
 
 interface PlayerContextType {
   currentChapter: Chapter | null;
@@ -1447,265 +1448,23 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     });
   }, [chapters, allReciters, currentChapter, currentReciter, startChapter]);
 
-  // MediaSession Metadata: Only recreate when track/reciter/ayah actually changes
-  // (never on play/pause toggles, which causes OS Now Playing notifications to flicker or drop)
-  useEffect(() => {
-    if (!('mediaSession' in navigator)) return;
-
-    if (!currentChapter || !currentReciter) {
-      navigator.mediaSession.playbackState = 'none';
-      return;
-    }
-
-    const ayahText = currentAyah ? ` • Ayah ${currentAyah.ayah}` : '';
-    const chapterTitle = `${currentChapter.name_simple} (${currentChapter.name_arabic})${ayahText}`;
-    const reciterName = currentReciter.name + (currentReciter.nameArabic ? ` (${currentReciter.nameArabic})` : '');
-
-    const artwork: MediaImage[] = [];
-    if (currentReciter.imageUrl) {
-      const fullImageUrl = currentReciter.imageUrl.startsWith('http')
-        ? currentReciter.imageUrl
-        : `${window.location.origin}${currentReciter.imageUrl}`;
-      artwork.push(
-        { src: fullImageUrl, sizes: '96x96', type: 'image/jpeg' },
-        { src: fullImageUrl, sizes: '256x256', type: 'image/jpeg' },
-        { src: fullImageUrl, sizes: '512x512', type: 'image/jpeg' }
-      );
-    }
-    artwork.push(
-      { src: `${window.location.origin}/pwa-192x192.png`, sizes: '96x96', type: 'image/png' },
-      { src: `${window.location.origin}/pwa-192x192.png`, sizes: '256x256', type: 'image/png' },
-      { src: `${window.location.origin}/pwa-512x512.png`, sizes: '512x512', type: 'image/png' }
-    );
-
-    try {
-      navigator.mediaSession.metadata = new MediaMetadata({
-        title: chapterTitle,
-        artist: reciterName,
-        album: 'The Noble Quran • القرآن الكريم',
-        artwork,
-      });
-    } catch (e) {
-      console.warn('Failed to set MediaSession metadata:', e);
-    }
-  }, [
-    currentChapter?.id,
-    currentChapter?.name_simple,
-    currentChapter?.name_arabic,
-    currentReciter?.id,
-    currentReciter?.name,
-    currentReciter?.nameArabic,
-    currentReciter?.imageUrl,
-    currentAyah?.surah,
-    currentAyah?.ayah,
-  ]);
-
-  // Keep MediaSession playbackState synchronized without rebuilding metadata
-  useEffect(() => {
-    if (!('mediaSession' in navigator)) return;
-    if (!currentChapter || !currentReciter) {
-      try { navigator.mediaSession.playbackState = 'none'; } catch {}
-      return;
-    }
-    try {
-      navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
-    } catch {}
-  }, [isPlaying, currentChapter?.id, currentReciter?.id]);
-
-  // Position state for phone lock screen scrubber (throttled to avoid spamming OS media bridge)
-  const lastPosSyncRef = useRef<number>(0);
-  useEffect(() => {
-    if (!('mediaSession' in navigator) || !navigator.mediaSession.setPositionState) return;
-    if (!currentChapter || !duration || isNaN(duration) || duration <= 0) return;
-
-    const now = Date.now();
-    if (now - lastPosSyncRef.current < 5000 && currentTime > 1) return;
-    lastPosSyncRef.current = now;
-
-    try {
-      navigator.mediaSession.setPositionState({
-        duration: Math.max(0, duration),
-        playbackRate: playbackRate || 1.0,
-        position: Math.min(Math.max(0, currentTime), duration),
-      });
-    } catch {
-      // Incase duration is out of range during track transitions
-    }
-  }, [currentTime, duration, playbackRate, currentChapter?.id, isPlaying]);
-
-  // MediaSession action handlers (next, prev, play, pause, seek) — 100% synchronous inside gesture
-  useEffect(() => {
-    if (!('mediaSession' in navigator)) return;
-
-    const actionHandlers: Array<[MediaSessionAction, MediaSessionActionHandler | null]> = [
-      ['play', () => {
-        const audio = quranAudioRef.current;
-        recordDiagEvent({
-          category: 'media_session',
-          event: 'MEDIASSESSION_ACTION_PLAY',
-          elementId: 'quran',
-          readyState: audio?.readyState,
-          networkState: audio?.networkState,
-          currentTime: audio?.currentTime,
-          src: audio?.src,
-        });
-        if (!audio) return;
-
-        markDeliberateUserPause(false);
-
-        const useResumeEngine =
-          isFeatureEnabled('lockScreenResumeEngine') || isFeatureEnabled('newAudioResumeEngine');
-        const playPromise = useResumeEngine
-          ? resumeQuranPlaybackSync({
-              fallbackUrls: attemptRef.current?.urls,
-            })
-          : audio.play();
-
-        playPromise
-          .then(() => {
-            setPlaybackError(null);
-            setIsPlaying(true);
-            if (
-              document.visibilityState === 'visible' &&
-              ambientAudioRef.current &&
-              ambientAudioRef.current.getAttribute('src')
-            ) {
-              ambientAudioRef.current.play().catch(() => {});
-            }
-            try { navigator.mediaSession.playbackState = 'playing'; } catch { /* ignore */ }
-          })
-          .catch((firstErr) => {
-            try { navigator.mediaSession.playbackState = 'paused'; } catch { /* ignore */ }
-            setIsPlaying(false);
-            setPlaybackError(
-              'Playback paused while locked — tap Play to continue from your saved position.'
-            );
-            recordDiagEvent({
-              category: 'error',
-              event: 'MEDIASSESSION_PLAY_FINAL_FAILURE',
-              elementId: 'quran',
-              readyState: audio.readyState,
-              networkState: audio.networkState,
-              errorCode: audio.error ? audio.error.code : null,
-              errorMessage: `${firstErr?.name || 'Error'}: ${firstErr?.message || 'Resume blocked'}`,
-              currentTime: audio.currentTime,
-              src: audio.src,
-            });
-          });
-      }],
-      ['pause', () => {
-        const audio = quranAudioRef.current;
-        recordDiagEvent({
-          category: 'media_session',
-          event: 'MEDIASSESSION_ACTION_PAUSE',
-          elementId: 'quran',
-          readyState: audio?.readyState,
-          networkState: audio?.networkState,
-          currentTime: audio?.currentTime,
-          src: audio?.src,
-        });
-        markDeliberateUserPause(true);
-        if (quranAudioRef.current) {
-          quranAudioRef.current.pause();
-        }
-        if (ambientAudioRef.current) {
-          ambientAudioRef.current.pause();
-        }
-        setIsPlaying(false);
-        try { navigator.mediaSession.playbackState = 'paused'; } catch { /* ignore */ }
-      }],
-      ['previoustrack', () => {
-        recordDiagEvent({
-          category: 'media_session',
-          event: 'MEDIASSESSION_ACTION_PREVIOUSTRACK',
-          elementId: 'quran',
-        });
-        markDeliberateUserPause(false);
-        prevChapterRef.current();
-      }],
-      ['nexttrack', () => {
-        recordDiagEvent({
-          category: 'media_session',
-          event: 'MEDIASSESSION_ACTION_NEXTTRACK',
-          elementId: 'quran',
-        });
-        markDeliberateUserPause(false);
-        nextChapterRef.current();
-      }],
-      ['seekbackward', (details) => {
-        const skip = details.seekOffset || 10;
-        recordDiagEvent({
-          category: 'media_session',
-          event: 'MEDIASSESSION_ACTION_SEEKBACKWARD',
-          elementId: 'quran',
-          details: { skip },
-        });
-        seekRef.current(Math.max((quranAudioRef.current?.currentTime || 0) - skip, 0));
-      }],
-      ['seekforward', (details) => {
-        const skip = details.seekOffset || 10;
-        recordDiagEvent({
-          category: 'media_session',
-          event: 'MEDIASSESSION_ACTION_SEEKFORWARD',
-          elementId: 'quran',
-          details: { skip },
-        });
-        seekRef.current(Math.min((quranAudioRef.current?.currentTime || 0) + skip, quranAudioRef.current?.duration || 0));
-      }],
-      ['seekto', (details) => {
-        if (details.seekTime !== undefined && details.seekTime !== null) {
-          recordDiagEvent({
-            category: 'media_session',
-            event: 'MEDIASSESSION_ACTION_SEEKTO',
-            elementId: 'quran',
-            details: { seekTime: details.seekTime },
-          });
-          seekRef.current(details.seekTime);
-        }
-      }],
-      ['stop', () => {
-        recordDiagEvent({
-          category: 'media_session',
-          event: 'MEDIASSESSION_ACTION_STOP',
-          elementId: 'quran',
-        });
-        markDeliberateUserPause(true);
-        if (quranAudioRef.current) {
-          quranAudioRef.current.pause();
-        }
-        if (ambientAudioRef.current) {
-          ambientAudioRef.current.pause();
-        }
-        setIsPlaying(false);
-        try { navigator.mediaSession.playbackState = 'paused'; } catch { /* ignore */ }
-      }],
-    ];
-
-    const registerHandlers = () => {
-      for (const [action, handler] of actionHandlers) {
-        try {
-          navigator.mediaSession.setActionHandler(action, handler);
-        } catch {
-          /* Some actions not supported on all devices */
-        }
-      }
-    };
-
-    registerHandlers();
-
-    // Re-assert MediaSession action handlers once audio actually enters `playing` so iOS
-    // standalone PWA (WKWebView) binds them to the active lock-screen Now Playing session.
-    const qa = getQuranAudio();
-    const onPlayingRebind = () => {
-      if (isFeatureEnabled('lockScreenResumeEngine')) {
-        registerHandlers();
-      }
-    };
-    qa.addEventListener('playing', onPlayingRebind);
-    return () => {
-      qa.removeEventListener('playing', onPlayingRebind);
-    };
-  }, []);
+  useMediaSessionSync({
+    currentChapter,
+    currentReciter,
+    currentAyah,
+    isPlaying,
+    currentTime,
+    duration,
+    playbackRate,
+    quranAudioRef,
+    ambientAudioRef,
+    attemptUrlsRef: attemptRef,
+    prevChapterRef,
+    nextChapterRef,
+    seekRef,
+    setIsPlaying,
+    setPlaybackError,
+  });
 
   return (
     <PlayerContext.Provider value={{
