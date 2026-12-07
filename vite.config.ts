@@ -209,7 +209,6 @@ export default defineConfig(() => {
           // Never intercept crawler verification files with cached index.html
           navigateFallbackDenylist: [
             /^\/api\/.*/,
-            /^\/ads\.txt$/,
             /^\/robots\.txt$/,
             /^\/sitemap\.xml$/,
             /^\/control-audio-test\.html$/,

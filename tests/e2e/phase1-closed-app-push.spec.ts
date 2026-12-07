@@ -76,12 +76,17 @@ test.describe('Phase 1 — PWA Closed-App Web Push & Late-Delivery Guard', () =>
     await expect(test10sBtn).toContainText(/Test Notification in 10s/i);
   });
 
-  test('3. AdSense verification meta tag remains intact and /diag surfaces closedAppWebPushEngine flag', async ({ page }) => {
+  test('3. Monetag verification meta tag is present, AdSense meta is removed, and /diag surfaces closedAppWebPushEngine flag', async ({ page }) => {
     await page.goto('/');
-    const adsenseMeta = await page
-      .locator('meta[name="google-adsense-account"]')
+    const monetagMeta = await page
+      .locator('meta[name="monetag"]')
       .getAttribute('content');
-    expect(adsenseMeta).toBe('ca-pub-5167781171496095');
+    expect(monetagMeta).toBe('159f1cb6ed1ed2c6995be811249e78ff');
+
+    const adsenseCount = await page
+      .locator('meta[name="google-adsense-account"]')
+      .count();
+    expect(adsenseCount).toBe(0);
 
     await page.goto('/diag');
     await expect(page.getByText(/Closed-App PWA Web Push/i)).toBeVisible();
