@@ -88,6 +88,11 @@ test.describe('Phase 1 — PWA Closed-App Web Push & Late-Delivery Guard', () =>
       .count();
     expect(adsenseCount).toBe(0);
 
+    const monetagScript = page.locator(
+      'script[src="https://quge5.com/88/tag.min.js"][data-zone="321839"]'
+    );
+    await expect(monetagScript).toHaveCount(1);
+
     await page.goto('/diag');
     await expect(page.getByText(/Closed-App PWA Web Push/i)).toBeVisible();
   });
