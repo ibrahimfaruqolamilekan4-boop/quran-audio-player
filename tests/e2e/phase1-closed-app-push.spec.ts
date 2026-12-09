@@ -88,13 +88,13 @@ test.describe('Phase 1 — PWA Closed-App Web Push & Late-Delivery Guard', () =>
       .count();
     expect(adsenseCount).toBe(0);
 
-    const oldMonetagScript = page.locator(
-      'script[src="https://quge5.com/88/tag.min.js"]'
+    const oldMonetagScripts = page.locator(
+      'script[src="https://quge5.com/88/tag.min.js"], script[src="https://al5sm.com/tag.min.js"]'
     );
-    await expect(oldMonetagScript).toHaveCount(0);
+    await expect(oldMonetagScripts).toHaveCount(0);
 
     const monetagScript = page.locator(
-      'script[src="https://al5sm.com/tag.min.js"][data-zone="12444227"]'
+      'script[src="https://n6wxm.com/vignette.min.js"][data-zone="12456960"]'
     );
     await expect(monetagScript).toHaveCount(1);
 
