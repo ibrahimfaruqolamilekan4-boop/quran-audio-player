@@ -673,6 +673,135 @@ export async function activateUserPremium(
 }
 
 /**
+ * Atomic payment completion + Premium stacking + idempotent referral commission creation.
+ * Prefers the Phase 3 Postgres RPC (`process_verified_payment_and_commission`) so
+ * racing webhooks/verify/poll calls can never double-grant days or duplicate commissions.
+ * Safely falls back to the legacy non-referral path if Phase 3 SQL hasn't been applied yet.
+ */
+export async function completeVerifiedPaymentAndCommission(input: {
+  txRef: string;
+  finalStatus: 'successful' | 'overpaid';
+  flwId?: string;
+  flwRef?: string | null;
+  amountPaid: number;
+  appFeeKobo?: number | null;
+  amountSettledKobo?: number | null;
+  flwPaymentType?: string | null;
+  paymentFingerprintHash?: string | null;
+  durationDays: number;
+  verifiedByFlwApi: boolean;
+  userId: string;
+  userEmail: string;
+  planCode: string;
+  metadata?: Record<string, any>;
+}): Promise<{
+  isPremium: boolean;
+  expiresAt: string;
+  alreadyProcessed: boolean;
+  bonusDaysGranted: number;
+  commissionCreated: boolean;
+  commissionAmountKobo: number;
+  skipReason?: string | null;
+}> {
+  const sb = getSupabaseAdmin();
+  const amountPaidKobo = Math.round(Number(input.amountPaid || 0) * 100);
+
+  if (sb) {
+    try {
+      const { data, error } = await sb.rpc('process_verified_payment_and_commission', {
+        p_tx_ref: input.txRef,
+        p_final_status: input.finalStatus,
+        p_flw_id: input.flwId || '',
+        p_flw_ref: input.flwRef || '',
+        p_amount_paid_kobo: amountPaidKobo,
+        p_app_fee_kobo: input.appFeeKobo ?? null,
+        p_amount_settled_kobo: input.amountSettledKobo ?? null,
+        p_flw_payment_type: input.flwPaymentType ?? null,
+        p_payment_fingerprint_hash: input.paymentFingerprintHash ?? null,
+        p_duration_days: input.durationDays || 30,
+        p_verified_by_flw_api: Boolean(input.verifiedByFlwApi),
+        p_metadata: input.metadata || {},
+      });
+
+      if (!error && data && data.ok) {
+        return {
+          isPremium: Boolean(data.is_premium),
+          expiresAt: data.expires_at || '',
+          alreadyProcessed: Boolean(data.already_processed),
+          bonusDaysGranted: Number(data.bonus_days_granted || 0),
+          commissionCreated: Boolean(data.commission_created),
+          commissionAmountKobo: Number(data.commission_amount_kobo || 0),
+          skipReason: data.skip_reason || null,
+        };
+      }
+      if (error && !error.message?.includes('does not exist') && error.code !== 'PGRST202') {
+        console.warn('[supabase-admin] atomic payment RPC notice:', error.message);
+      }
+    } catch (rpcErr: any) {
+      console.warn('[supabase-admin] atomic payment RPC fallback:', rpcErr?.message || rpcErr);
+    }
+  }
+
+  // Fallback path (preserves existing payment activation before Phase 3 SQL is applied)
+  await updatePaymentStatus(input.txRef, {
+    status: input.finalStatus,
+    flw_id: input.flwId,
+    flw_ref: input.flwRef || undefined,
+    amount_paid: input.amountPaid,
+    paid_at: new Date().toISOString(),
+    metadata: input.metadata,
+  });
+
+  const { isPremium, expiresAt } = await activateUserPremium(
+    input.userId,
+    input.userEmail,
+    input.planCode,
+    input.durationDays,
+    input.flwId
+  );
+
+  return {
+    isPremium,
+    expiresAt,
+    alreadyProcessed: false,
+    bonusDaysGranted: 0,
+    commissionCreated: false,
+    commissionAmountKobo: 0,
+    skipReason: 'rpc_unavailable_fallback',
+  };
+}
+
+/**
+ * Reverses any pending/available commission when a verified refund or chargeback occurs.
+ */
+export async function reversePaymentCommissionByTxRef(
+  txRef: string,
+  newStatus: 'refunded' | 'chargeback' | 'failed',
+  reason: string
+): Promise<{ ok: boolean; reversed: boolean }> {
+  const sb = getSupabaseAdmin();
+  if (!sb || !txRef) return { ok: false, reversed: false };
+
+  try {
+    const payment = await getPaymentByTxRef(txRef);
+    if (!payment?.id) return { ok: false, reversed: false };
+
+    const { data, error } = await sb.rpc('reverse_payment_commission', {
+      p_payment_id: payment.id,
+      p_new_payment_status: newStatus,
+      p_reason: reason,
+    });
+
+    if (!error && data) {
+      return { ok: true, reversed: Boolean(data.reversed) };
+    }
+  } catch (err) {
+    console.warn('[supabase-admin] reversePaymentCommission error:', err);
+  }
+  return { ok: false, reversed: false };
+}
+
+/**
  * List payments with search, pagination, and status filters for admin panel
  */
 export async function listPaymentsAdmin(options: {

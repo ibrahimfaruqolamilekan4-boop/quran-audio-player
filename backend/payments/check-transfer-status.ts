@@ -6,10 +6,15 @@ import { requireAuth, sendJson } from '../_lib.mjs';
 import {
   getPaymentByTxRef,
   updatePaymentStatus,
-  activateUserPremium,
+  completeVerifiedPaymentAndCommission,
   getPlanByCode,
 } from '../lib/supabase-server';
 import { getFlutterwaveSecretKey } from '../lib/flutterwave';
+import {
+  extractFlutterwaveFeeAndSettlement,
+  getReferralSettingsServer,
+  nairaToKobo,
+} from '../lib/referrals-server';
 
 export default async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
   if (req.method !== 'GET') {
@@ -49,8 +54,10 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     let flwTxId: string | undefined = undefined;
     let flwRef: string | undefined = undefined;
     let amountPaid = 0;
+    let verifiedByApi = false;
+    let flwPayloadData: any = null;
 
-    if (flwSecretKey) {
+    if (flwSecretKey && !flwSecretKey.includes('placeholder')) {
       try {
         const flwRes = await fetch(
           `https://api.flutterwave.com/v3/transactions/verify-by-reference?tx_ref=${encodeURIComponent(txRef)}`,
@@ -70,6 +77,8 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
               amountPaid = Number(data.amount);
               flwTxId = String(data.id || '');
               flwRef = data.flw_ref;
+              flwPayloadData = data;
+              verifiedByApi = true;
               isSuccess = true;
             }
           }
@@ -105,29 +114,36 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       }
 
       const finalStatus = amountPaid > requiredAmount ? 'overpaid' : 'successful';
-      await updatePaymentStatus(txRef, {
-        status: finalStatus,
-        flw_id: flwTxId,
-        flw_ref: flwRef,
-        amount_paid: amountPaid,
-        paid_at: new Date().toISOString(),
-      });
-
       const plan = await getPlanByCode(payment.plan_code);
       const durationDays = plan?.duration_days || 30;
-
-      const { isPremium, expiresAt } = await activateUserPremium(
-        payment.user_id,
-        user.email,
-        payment.plan_code,
-        durationDays,
-        flwTxId
+      const feeDetails = extractFlutterwaveFeeAndSettlement(
+        flwPayloadData,
+        nairaToKobo(amountPaid),
+        await getReferralSettingsServer()
       );
+
+      const outcome = await completeVerifiedPaymentAndCommission({
+        txRef,
+        finalStatus,
+        flwId: flwTxId,
+        flwRef: flwRef || null,
+        amountPaid,
+        appFeeKobo: feeDetails.appFeeKobo,
+        amountSettledKobo: feeDetails.amountSettledKobo,
+        flwPaymentType: feeDetails.paymentType,
+        paymentFingerprintHash: feeDetails.paymentFingerprintHash,
+        durationDays,
+        verifiedByFlwApi: verifiedByApi,
+        userId: payment.user_id,
+        userEmail: user.email,
+        planCode: payment.plan_code,
+      });
 
       return sendJson(res, 200, {
         status: 'successful',
-        isPremium,
-        expiresAt,
+        isPremium: outcome.isPremium,
+        expiresAt: outcome.expiresAt,
+        bonusDaysGranted: outcome.bonusDaysGranted,
         amountPaid,
       });
     }

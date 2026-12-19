@@ -40,14 +40,15 @@ import { BackgroundsAdmin } from './admin/BackgroundsAdmin';
 import { PlansAdmin } from './admin/PlansAdmin';
 import { PaymentsAdmin } from './admin/PaymentsAdmin';
 import { AdhanVoicesAdmin } from './admin/AdhanVoicesAdmin';
-import { Coins, CreditCard, Volume2 } from 'lucide-react';
+import { ReferralsAdmin } from './admin/ReferralsAdmin';
+import { Coins, CreditCard, Volume2, Gift } from 'lucide-react';
 import localforage from 'localforage';
 import type { Reciter } from '../types';
 
 import { CoverageReportAdmin } from './admin/CoverageReportAdmin';
 import { BarChart3 } from 'lucide-react';
 
-type TabId = 'reciters' | 'recitations' | 'coverage' | 'backgrounds' | 'adhan' | 'media' | 'users' | 'plans' | 'payments';
+type TabId = 'reciters' | 'recitations' | 'coverage' | 'backgrounds' | 'adhan' | 'media' | 'users' | 'plans' | 'payments' | 'referrals';
 
 type Toast = (message: string, type?: 'success' | 'error') => void;
 type AskConfirm = (title: string, message: string, onConfirm: () => Promise<void> | void) => void;
@@ -573,6 +574,7 @@ export function AdminView() {
             ['users', 'Community & Users', Shield],
             ['plans', 'Pricing Plans', Coins],
             ['payments', 'Payments & Rec', CreditCard],
+            ['referrals', 'Referrals', Gift],
           ] as Array<[TabId, string, any]>).map(([id, label, Icon]) => (
             <button
               key={id}
@@ -666,6 +668,11 @@ export function AdminView() {
       {/* TAB: PAYMENTS */}
       {activeTab === 'payments' && (
         <PaymentsAdmin showToast={showToast} askConfirm={askConfirm} />
+      )}
+
+      {/* TAB: REFERRALS */}
+      {activeTab === 'referrals' && (
+        <ReferralsAdmin showToast={showToast} askConfirm={askConfirm} />
       )}
 
       {/* TAB: RECITATIONS */}

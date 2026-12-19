@@ -26,6 +26,8 @@ export interface FeatureFlagsState {
   closedAppWebPushEngine: boolean;
   /** Phase 2 (PR #2): Native Capacitor offline 10-day on-device Adhan scheduler & Reliability Check */
   nativeOfflineAdhanEngine: boolean;
+  /** Referral & Ambassador Program (default OFF; admin override enabled) */
+  referralsEnabled: boolean;
 }
 
 export interface FeatureFlagMetadata {
@@ -127,6 +129,17 @@ export const FEATURE_FLAG_CATALOG: FeatureFlagMetadata[] = [
     rollbackPlan:
       'Toggle off `nativeOfflineAdhanEngine` in /diag to fall back to in-app + web push scheduling, or revert PR (`feat/phase2-native-offline-adhan`).',
   },
+  {
+    key: 'referralsEnabled',
+    label: 'Referral & Ambassador Program (referrals_enabled)',
+    phase: 'Referrals',
+    description:
+      'Unique referral codes, ?ref= attribution, atomic verified-payment commissions in integer kobo, ambassador dashboard, payouts CSV, and fraud review.',
+    rolloutPercentage: 0,
+    defaultEnabled: false,
+    rollbackPlan:
+      'Toggle off `referrals_enabled` in Admin → Referrals (or `UPDATE public.referral_settings SET referrals_enabled = false WHERE id = 1;`). Existing payments and auth are unaffected.',
+  },
 ];
 
 const STORAGE_KEY = 'nooraya_feature_flags_v1';
@@ -141,6 +154,7 @@ const DEFAULT_FLAGS: FeatureFlagsState = {
   scheduledAdhanEngine: true,
   closedAppWebPushEngine: true,
   nativeOfflineAdhanEngine: true,
+  referralsEnabled: false,
 };
 
 /**
