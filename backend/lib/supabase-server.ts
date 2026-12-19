@@ -707,23 +707,23 @@ export async function completeVerifiedPaymentAndCommission(input: {
   const amountPaidKobo = Math.round(Number(input.amountPaid || 0) * 100);
 
   if (sb) {
-    try {
-      const { data, error } = await sb.rpc('process_verified_payment_and_commission', {
-        p_tx_ref: input.txRef,
-        p_final_status: input.finalStatus,
-        p_flw_id: input.flwId || '',
-        p_flw_ref: input.flwRef || '',
-        p_amount_paid_kobo: amountPaidKobo,
-        p_app_fee_kobo: input.appFeeKobo ?? null,
-        p_amount_settled_kobo: input.amountSettledKobo ?? null,
-        p_flw_payment_type: input.flwPaymentType ?? null,
-        p_payment_fingerprint_hash: input.paymentFingerprintHash ?? null,
-        p_duration_days: input.durationDays || 30,
-        p_verified_by_flw_api: Boolean(input.verifiedByFlwApi),
-        p_metadata: input.metadata || {},
-      });
+    const { data, error } = await sb.rpc('process_verified_payment_and_commission', {
+      p_tx_ref: input.txRef,
+      p_final_status: input.finalStatus,
+      p_flw_id: input.flwId || '',
+      p_flw_ref: input.flwRef || '',
+      p_amount_paid_kobo: amountPaidKobo,
+      p_app_fee_kobo: input.appFeeKobo ?? null,
+      p_amount_settled_kobo: input.amountSettledKobo ?? null,
+      p_flw_payment_type: input.flwPaymentType ?? null,
+      p_payment_fingerprint_hash: input.paymentFingerprintHash ?? null,
+      p_duration_days: input.durationDays || 30,
+      p_verified_by_flw_api: Boolean(input.verifiedByFlwApi),
+      p_metadata: input.metadata || {},
+    });
 
-      if (!error && data && data.ok) {
+    if (!error) {
+      if (data && data.ok) {
         return {
           isPremium: Boolean(data.is_premium),
           expiresAt: data.expires_at || '',
@@ -734,15 +734,26 @@ export async function completeVerifiedPaymentAndCommission(input: {
           skipReason: data.skip_reason || null,
         };
       }
-      if (error && !error.message?.includes('does not exist') && error.code !== 'PGRST202') {
-        console.warn('[supabase-admin] atomic payment RPC notice:', error.message);
-      }
-    } catch (rpcErr: any) {
-      console.warn('[supabase-admin] atomic payment RPC fallback:', rpcErr?.message || rpcErr);
+      // RPC ran cleanly and rejected (e.g. payment_not_found) — surface error without activating Premium
+      throw new Error(data?.error || 'Verified payment completion rejected by database.');
     }
+
+    const msg = String(error.message || '');
+    const isFunctionMissing =
+      error.code === 'PGRST202' ||
+      error.code === '42883' ||
+      /Could not find the function.*process_verified_payment_and_commission/i.test(msg) ||
+      /function.*process_verified_payment_and_commission.*does not exist/i.test(msg);
+
+    if (!isFunctionMissing) {
+      // Do NOT fall back on ambiguous/timeout/network errors (could double-grant if RPC actually committed)
+      throw new Error(`Retryable payment completion error: ${msg || error.code || 'unknown'}`);
+    }
+
+    console.warn('[supabase-admin] Phase 3 RPC not yet installed; using legacy payment completion fallback.');
   }
 
-  // Fallback path (preserves existing payment activation before Phase 3 SQL is applied)
+  // Fallback path ONLY when Supabase is unconfigured or Phase 3 SQL migration has not been applied yet
   await updatePaymentStatus(input.txRef, {
     status: input.finalStatus,
     flw_id: input.flwId,

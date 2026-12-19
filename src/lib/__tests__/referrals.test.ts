@@ -7,6 +7,8 @@ import {
   escapeCsvCell,
   generateSafeReferralCode,
   hashPrivacySignal,
+  isUnverifiedTestModeAllowed,
+  isValidFlutterwaveKey,
   isValidReferralCodeFormat,
   nairaToKobo,
   normalizeReferralCode,
@@ -16,6 +18,7 @@ import {
   describeReferralRulesPlain,
   formatBpsPercent,
   formatNairaFromKobo,
+  isTerminalReferralAttributionError,
 } from '../referrals';
 
 describe('Referral integer-kobo commission engine', () => {
@@ -80,6 +83,23 @@ describe('Referral integer-kobo commission engine', () => {
     expect(withMissing.amountSettledKobo).toBeNull();
     expect(withMissing.netKobo).toBe(48925);
     expect(withMissing.paymentFingerprintHash).toBeNull();
+
+    // Rejects anomalous processor response where amount_settled > gross so net never exceeds gross
+    const withInflatedSettlement = extractFlutterwaveFeeAndSettlement(
+      { app_fee: 10.75, amount_settled: 99999, payment_type: 'card' },
+      50000
+    );
+    expect(withInflatedSettlement.appFeeKobo).toBe(1075);
+    expect(withInflatedSettlement.amountSettledKobo).toBeNull();
+    expect(withInflatedSettlement.netKobo).toBe(48925);
+
+    const withExcessiveFee = extractFlutterwaveFeeAndSettlement(
+      { app_fee: 900, amount_settled: 99999, payment_type: 'card' },
+      50000
+    );
+    expect(withExcessiveFee.appFeeKobo).toBe(50000);
+    expect(withExcessiveFee.amountSettledKobo).toBeNull();
+    expect(withExcessiveFee.netKobo).toBe(0);
   });
 
   it('applies Flutterwave Nigeria transfer fee tiers accurately', () => {
@@ -156,5 +176,21 @@ describe('Referral UI formatting helpers', () => {
     expect(text).toContain('first 3 month(s)');
     expect(text).toContain('14 days');
     expect(text).toContain('+3 extra Premium day(s)');
+  });
+
+  it('rejects placeholder Flutterwave keys and gates unverified test mode safely', () => {
+    expect(isValidFlutterwaveKey('')).toBe(false);
+    expect(isValidFlutterwaveKey(undefined)).toBe(false);
+    expect(isValidFlutterwaveKey('FLWSECK_TEST-placeholder-key')).toBe(false);
+    expect(isValidFlutterwaveKey('FLWSECK_TEST-real123456')).toBe(true);
+    expect(isUnverifiedTestModeAllowed()).toBe(false);
+  });
+
+  it('distinguishes transient profile errors from terminal attribution rejections', () => {
+    expect(isTerminalReferralAttributionError('Account profile not ready yet. Please try again.')).toBe(false);
+    expect(isTerminalReferralAttributionError('The referral program is currently turned off.')).toBe(false);
+    expect(isTerminalReferralAttributionError('That referral code does not exist.')).toBe(true);
+    expect(isTerminalReferralAttributionError('You cannot refer yourself.')).toBe(true);
+    expect(isTerminalReferralAttributionError('Referral codes can only be added before your first Premium payment.')).toBe(true);
   });
 });

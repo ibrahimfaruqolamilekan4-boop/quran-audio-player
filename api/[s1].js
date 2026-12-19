@@ -2052,22 +2052,22 @@ async function completeVerifiedPaymentAndCommission(input) {
   const sb = getSupabaseAdmin();
   const amountPaidKobo = Math.round(Number(input.amountPaid || 0) * 100);
   if (sb) {
-    try {
-      const { data, error } = await sb.rpc("process_verified_payment_and_commission", {
-        p_tx_ref: input.txRef,
-        p_final_status: input.finalStatus,
-        p_flw_id: input.flwId || "",
-        p_flw_ref: input.flwRef || "",
-        p_amount_paid_kobo: amountPaidKobo,
-        p_app_fee_kobo: input.appFeeKobo ?? null,
-        p_amount_settled_kobo: input.amountSettledKobo ?? null,
-        p_flw_payment_type: input.flwPaymentType ?? null,
-        p_payment_fingerprint_hash: input.paymentFingerprintHash ?? null,
-        p_duration_days: input.durationDays || 30,
-        p_verified_by_flw_api: Boolean(input.verifiedByFlwApi),
-        p_metadata: input.metadata || {}
-      });
-      if (!error && data && data.ok) {
+    const { data, error } = await sb.rpc("process_verified_payment_and_commission", {
+      p_tx_ref: input.txRef,
+      p_final_status: input.finalStatus,
+      p_flw_id: input.flwId || "",
+      p_flw_ref: input.flwRef || "",
+      p_amount_paid_kobo: amountPaidKobo,
+      p_app_fee_kobo: input.appFeeKobo ?? null,
+      p_amount_settled_kobo: input.amountSettledKobo ?? null,
+      p_flw_payment_type: input.flwPaymentType ?? null,
+      p_payment_fingerprint_hash: input.paymentFingerprintHash ?? null,
+      p_duration_days: input.durationDays || 30,
+      p_verified_by_flw_api: Boolean(input.verifiedByFlwApi),
+      p_metadata: input.metadata || {}
+    });
+    if (!error) {
+      if (data && data.ok) {
         return {
           isPremium: Boolean(data.is_premium),
           expiresAt: data.expires_at || "",
@@ -2078,12 +2078,14 @@ async function completeVerifiedPaymentAndCommission(input) {
           skipReason: data.skip_reason || null
         };
       }
-      if (error && !error.message?.includes("does not exist") && error.code !== "PGRST202") {
-        console.warn("[supabase-admin] atomic payment RPC notice:", error.message);
-      }
-    } catch (rpcErr) {
-      console.warn("[supabase-admin] atomic payment RPC fallback:", rpcErr?.message || rpcErr);
+      throw new Error(data?.error || "Verified payment completion rejected by database.");
     }
+    const msg = String(error.message || "");
+    const isFunctionMissing = error.code === "PGRST202" || error.code === "42883" || /Could not find the function.*process_verified_payment_and_commission/i.test(msg) || /function.*process_verified_payment_and_commission.*does not exist/i.test(msg);
+    if (!isFunctionMissing) {
+      throw new Error(`Retryable payment completion error: ${msg || error.code || "unknown"}`);
+    }
+    console.warn("[supabase-admin] Phase 3 RPC not yet installed; using legacy payment completion fallback.");
   }
   await updatePaymentStatus(input.txRef, {
     status: input.finalStatus,
@@ -3988,14 +3990,42 @@ function generateSafeReferralCode(length = 8) {
   }
   return out;
 }
-var fallbackHashSalt = null;
+var warnedMissingHashSalt = false;
 function getHashSalt() {
   const configured = process.env.REFERRAL_HASH_SALT || process.env.AUTH_SECRET;
   if (configured && configured.trim()) return configured.trim();
-  if (!fallbackHashSalt) {
-    fallbackHashSalt = crypto6.randomBytes(32).toString("hex");
+  const isDeployed = Boolean(process.env.VERCEL || process.env.NODE_ENV === "production");
+  const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+  if (isDeployed) {
+    if (serviceKey) {
+      if (!warnedMissingHashSalt) {
+        warnedMissingHashSalt = true;
+        console.error(
+          "[referrals] SECURITY WARNING: REFERRAL_HASH_SALT (or AUTH_SECRET) is not set. Set REFERRAL_HASH_SALT in environment variables; using deterministic domain-separated service salt until configured."
+        );
+      }
+      return crypto6.createHmac("sha256", serviceKey).update("nooraya:referral-privacy-salt:v1").digest("hex");
+    }
+    throw new Error("REFERRAL_HASH_SALT (or AUTH_SECRET) must be configured in production.");
   }
-  return fallbackHashSalt;
+  if (!warnedMissingHashSalt && process.env.NODE_ENV !== "test") {
+    warnedMissingHashSalt = true;
+    console.warn("[referrals] Using deterministic local-dev privacy hash salt because REFERRAL_HASH_SALT is unset.");
+  }
+  return "nooraya-local-dev-hash-salt-v1";
+}
+function isProductionRuntime() {
+  return Boolean(process.env.VERCEL || process.env.NODE_ENV === "production");
+}
+function isValidFlutterwaveKey(key) {
+  if (typeof key !== "string") return false;
+  const trimmed = key.trim().replace(/^['"]|['"]$/g, "");
+  if (!trimmed) return false;
+  return !trimmed.toLowerCase().includes("placeholder");
+}
+function isUnverifiedTestModeAllowed() {
+  if (isProductionRuntime()) return false;
+  return process.env.ALLOW_UNVERIFIED_TEST_PAYMENTS === "true";
 }
 function hashPrivacySignal(value) {
   const clean = typeof value === "string" ? value.trim().toLowerCase() : "";
@@ -4034,20 +4064,24 @@ function extractFlutterwaveFeeAndSettlement(flwData, grossKobo, settings = DEFAU
   const rawSettled = flwData?.amount_settled;
   const hasAppFee = rawAppFee !== void 0 && rawAppFee !== null && Number.isFinite(Number(rawAppFee)) && Number(rawAppFee) >= 0;
   const hasSettled = rawSettled !== void 0 && rawSettled !== null && Number.isFinite(Number(rawSettled)) && Number(rawSettled) >= 0;
-  const amountSettledKobo = hasSettled ? nairaToKobo(rawSettled) : null;
+  const rawSettledKobo = hasSettled ? nairaToKobo(rawSettled) : null;
+  const amountSettledKobo = rawSettledKobo !== null && rawSettledKobo >= 0 && rawSettledKobo <= grossKobo ? rawSettledKobo : null;
   let appFeeKobo;
   if (hasAppFee && Number(rawAppFee) > 0) {
-    appFeeKobo = nairaToKobo(rawAppFee);
-  } else if (amountSettledKobo !== null && amountSettledKobo <= grossKobo) {
-    appFeeKobo = grossKobo - amountSettledKobo;
+    appFeeKobo = Math.min(grossKobo, nairaToKobo(rawAppFee));
+  } else if (amountSettledKobo !== null) {
+    appFeeKobo = Math.max(0, grossKobo - amountSettledKobo);
   } else {
-    appFeeKobo = estimateFlutterwaveLocalFeeKobo(
+    appFeeKobo = Math.min(
       grossKobo,
-      settings.default_flw_fee_bps,
-      settings.default_vat_bps
+      estimateFlutterwaveLocalFeeKobo(
+        grossKobo,
+        settings.default_flw_fee_bps,
+        settings.default_vat_bps
+      )
     );
   }
-  const netKobo = amountSettledKobo !== null && amountSettledKobo <= grossKobo ? amountSettledKobo : Math.max(0, grossKobo - appFeeKobo);
+  const netKobo = amountSettledKobo !== null ? amountSettledKobo : Math.max(0, grossKobo - appFeeKobo);
   const card = flwData?.card;
   const meta = flwData?.meta || {};
   const fpSource = card?.first_6digits && card?.last_4digits ? `card:${card.first_6digits}:${card.last_4digits}:${card.issuer || ""}` : meta?.originatoraccountnumber ? `bank:${meta.originatoraccountnumber}:${meta.bankname || ""}` : null;
@@ -4199,6 +4233,8 @@ async function handler20(req, res) {
     }
     const txIdStr = String(transaction_id).trim();
     const flwSecretKey = getFlutterwaveSecretKey();
+    const hasValidKey = isValidFlutterwaveKey(flwSecretKey);
+    const allowMock = isUnverifiedTestModeAllowed();
     const plan = await getPlanByCode(plan_code);
     if (!plan || !plan.is_active) {
       return sendJson(res, 400, { error: "Selected plan is not currently available." });
@@ -4209,7 +4245,7 @@ async function handler20(req, res) {
     let verifiedTxRef = tx_ref || "";
     let flwRef = null;
     let flwPayloadData = null;
-    if (flwSecretKey && !flwSecretKey.includes("placeholder")) {
+    if (hasValidKey) {
       const flwRes = await fetch(
         `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(txIdStr)}/verify`,
         {
@@ -4237,11 +4273,16 @@ async function handler20(req, res) {
       flwRef = flwData?.data?.flw_ref || null;
       flwPayloadData = flwData?.data || null;
       isVerified = true;
-    } else {
-      console.warn("[Payments] FLW_SECRET_KEY not set. Operating in resilient test verification mode.");
+    } else if (allowMock) {
+      console.warn("[Payments] Non-production ALLOW_UNVERIFIED_TEST_PAYMENTS mock verification used.");
       isVerified = Boolean(txIdStr);
       verifiedAmount = plan.amount;
       verifiedCurrency = plan.currency || "NGN";
+    } else {
+      console.error("[Payments] FLW_SECRET_KEY is missing or placeholder; refusing unverified payment verification.");
+      return sendJson(res, 503, {
+        error: "Payment verification gateway is not configured on the server."
+      });
     }
     if (!isVerified) {
       return sendJson(res, 400, { error: "Payment verification failed." });
@@ -4288,7 +4329,7 @@ async function handler20(req, res) {
         }
       });
     }
-    const verifiedByApi = Boolean(flwSecretKey && !flwSecretKey.includes("placeholder"));
+    const verifiedByApi = hasValidKey;
     const feeDetails = extractFlutterwaveFeeAndSettlement(
       flwPayloadData,
       nairaToKobo(verifiedAmount),
@@ -4342,15 +4383,18 @@ async function handler21(req, res) {
   }
   const secretHash = getFlutterwaveWebhookHash();
   const signature = String(req.headers["verif-hash"] || "").trim();
-  const isProd = Boolean(process.env.VERCEL || process.env.NODE_ENV === "production");
-  if (!secretHash && isProd) {
-    console.error("[flw-webhook] FLW_WEBHOOK_HASH is missing in production; rejecting webhook.");
+  const allowUnsignedLocal = isUnverifiedTestModeAllowed() && process.env.ALLOW_UNSIGNED_WEBHOOK_LOCAL === "true";
+  if (!secretHash && !allowUnsignedLocal) {
+    console.error("[flw-webhook] FLW_WEBHOOK_HASH is missing; rejecting webhook.");
     return sendJson(res, 500, { error: "Webhook verification secret is not configured." });
   }
   if (secretHash && (!signature || !safeEqual(signature, secretHash))) {
     console.warn("[flw-webhook] Signature mismatch received");
     return sendJson(res, 401, { error: "Invalid webhook signature hash." });
   }
+  const flwSecretKey = getFlutterwaveSecretKey();
+  const hasValidKey = isValidFlutterwaveKey(flwSecretKey);
+  const allowMock = isUnverifiedTestModeAllowed();
   try {
     const payload = await readJson(req);
     const event = String(payload?.event || "").toLowerCase();
@@ -4359,14 +4403,66 @@ async function handler21(req, res) {
       return sendJson(res, 200, { received: true, ignored: true });
     }
     if (event.includes("refund") || event.includes("chargeback") || String(data.status || "").toLowerCase() === "refunded") {
-      const txRef2 = String(data.tx_ref || data.transaction_ref || "");
-      if (txRef2) {
-        const reversalStatus = event.includes("chargeback") ? "chargeback" : "refunded";
-        const reason = event || "flutterwave_refund_webhook";
-        const result = await reversePaymentCommissionByTxRef(txRef2, reversalStatus, reason);
-        return sendJson(res, 200, { received: true, reversed: result.reversed, status: reversalStatus });
+      const txRef2 = String(data.tx_ref || data.transaction_ref || "").trim();
+      const txId2 = String(data.id || data.TransactionId || "").trim();
+      if (!txRef2 && !txId2) {
+        return sendJson(res, 200, { received: true, ignored: true, warning: "No tx_ref in refund webhook" });
       }
-      return sendJson(res, 200, { received: true, ignored: true, warning: "No tx_ref in refund webhook" });
+      if (!hasValidKey && !allowMock) {
+        console.error("[flw-webhook] FLW_SECRET_KEY missing; refusing unverified refund webhook.");
+        return sendJson(res, 503, { error: "Payment verification key not configured." });
+      }
+      let resolvedTxRef = txRef2;
+      let refundConfirmed = allowMock && !hasValidKey;
+      if (hasValidKey) {
+        const verifyUrl = txId2 ? `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(txId2)}/verify` : `https://api.flutterwave.com/v3/transactions/verify-by-reference?tx_ref=${encodeURIComponent(txRef2)}`;
+        const verifyRes = await fetch(verifyUrl, {
+          headers: {
+            Authorization: `Bearer ${flwSecretKey}`,
+            "Content-Type": "application/json"
+          }
+        });
+        if (!verifyRes.ok) {
+          console.warn(`[flw-webhook] Could not API-verify refund event for tx_ref=${txRef2 || txId2}`);
+          return sendJson(res, 502, { error: "Could not verify refund event with Flutterwave API." });
+        }
+        const verifyData = await verifyRes.json();
+        const verifiedObj = verifyData?.data;
+        const verifiedRef = String(verifiedObj?.tx_ref || txRef2).trim();
+        const verifiedStatusLower = String(verifiedObj?.status || "").toLowerCase();
+        if (!verifiedObj || txRef2 && verifiedRef && verifiedRef !== txRef2) {
+          return sendJson(res, 400, { error: "Refund webhook tx_ref mismatch." });
+        }
+        resolvedTxRef = verifiedRef || txRef2;
+        if (["refunded", "chargeback", "reversed", "cancelled", "failed"].includes(verifiedStatusLower)) {
+          refundConfirmed = true;
+        } else if (verifiedObj?.id || txId2) {
+          const checkRefundUrl = `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(
+            String(verifiedObj?.id || txId2)
+          )}/refunds`;
+          const refundRes = await fetch(checkRefundUrl, {
+            headers: {
+              Authorization: `Bearer ${flwSecretKey}`,
+              "Content-Type": "application/json"
+            }
+          }).catch(() => null);
+          if (refundRes && refundRes.ok) {
+            const refundJson = await refundRes.json().catch(() => ({}));
+            const list = Array.isArray(refundJson?.data) ? refundJson.data : refundJson?.data ? [refundJson.data] : [];
+            refundConfirmed = list.some(
+              (r) => ["completed", "successful", "processed", "refunded"].includes(String(r?.status || "").toLowerCase())
+            );
+          }
+        }
+      }
+      if (!refundConfirmed || !resolvedTxRef) {
+        console.warn(`[flw-webhook] Refund/chargeback not confirmed by Flutterwave API for tx_ref=${txRef2 || txId2}`);
+        return sendJson(res, 409, { error: "Refund or chargeback not confirmed with Flutterwave API." });
+      }
+      const reversalStatus = event.includes("chargeback") ? "chargeback" : "refunded";
+      const reason = event || "flutterwave_refund_webhook";
+      const result = await reversePaymentCommissionByTxRef(resolvedTxRef, reversalStatus, reason);
+      return sendJson(res, 200, { received: true, reversed: result.reversed, status: reversalStatus });
     }
     if (event !== "charge.completed") {
       return sendJson(res, 200, { received: true, ignored: true });
@@ -4385,7 +4481,10 @@ async function handler21(req, res) {
     if (payment.status === "successful" || payment.status === "overpaid") {
       return sendJson(res, 200, { received: true, message: "Payment already processed" });
     }
-    const flwSecretKey = (process.env.FLW_SECRET_KEY || "").trim();
+    if (!hasValidKey && !allowMock) {
+      console.error("[flw-webhook] FLW_SECRET_KEY missing; refusing unverified webhook.");
+      return sendJson(res, 503, { error: "Payment verification key not configured." });
+    }
     let verifiedByApi = false;
     let verifiedStatus = String(data.status || "");
     let verifiedAmount = Number(data.amount) || 0;
@@ -4393,7 +4492,7 @@ async function handler21(req, res) {
     let flwRef = data.flw_ref || null;
     let verifiedTxRef = txRef;
     let flwVerifyPayload = data;
-    if (flwSecretKey && !flwSecretKey.includes("placeholder") && txId) {
+    if (hasValidKey && txId) {
       try {
         const verifyRes = await fetch(
           `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(txId)}/verify`,
@@ -4420,7 +4519,7 @@ async function handler21(req, res) {
         console.warn("[flw-webhook] Flutterwave server verification call error:", err);
       }
     }
-    if (flwSecretKey && !flwSecretKey.includes("placeholder") && !verifiedByApi) {
+    if (hasValidKey && !verifiedByApi) {
       console.warn(`[flw-webhook] Refusing unverified webhook payload for tx_ref=${txRef}`);
       return sendJson(res, 502, { error: "Could not verify transaction with Flutterwave API. Will retry." });
     }
@@ -4848,13 +4947,18 @@ async function handler24(req, res) {
       });
     }
     const flwSecretKey = getFlutterwaveSecretKey();
+    const hasValidKey = isValidFlutterwaveKey(flwSecretKey);
+    const allowMock = isUnverifiedTestModeAllowed();
+    if (!hasValidKey && !allowMock) {
+      return sendJson(res, 503, { error: "Payment verification gateway is not configured on the server." });
+    }
     let isSuccess = false;
     let flwTxId = void 0;
     let flwRef = void 0;
     let amountPaid = 0;
     let verifiedByApi = false;
     let flwPayloadData = null;
-    if (flwSecretKey && !flwSecretKey.includes("placeholder")) {
+    if (hasValidKey) {
       try {
         const flwRes = await fetch(
           `https://api.flutterwave.com/v3/transactions/verify-by-reference?tx_ref=${encodeURIComponent(txRef)}`,
@@ -4884,7 +4988,7 @@ async function handler24(req, res) {
       }
     }
     const forceSimulate = parsedUrl.searchParams.get("simulate") === "true";
-    if (!isSuccess && (!flwSecretKey || flwSecretKey.includes("placeholder")) && forceSimulate) {
+    if (!isSuccess && !hasValidKey && allowMock && forceSimulate) {
       isSuccess = true;
       amountPaid = payment.amount;
     }
@@ -8065,24 +8169,26 @@ async function handler33(req, res) {
         await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: "already_referred", ipHash, deviceHash });
         return sendJson(res, 409, { error: `Your account is already linked to referral code ${existingRef.code_used}.` });
       }
-      if (source === "late_add") {
-        const [{ count: paidCount }, { data: profile }] = await Promise.all([
-          sb.from("payments").select("*", { count: "exact", head: true }).eq("user_id", profileId).in("status", ["successful", "overpaid"]),
-          sb.from("profiles").select("created_at").eq("id", profileId).maybeSingle()
-        ]);
-        if ((paidCount || 0) > 0) {
-          await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: "already_paid", ipHash, deviceHash });
-          return sendJson(res, 400, { error: "Referral codes can only be added before your first Premium payment." });
-        }
-        const createdMs = profile?.created_at ? new Date(profile.created_at).getTime() : 0;
-        const daysOld = createdMs ? (Date.now() - createdMs) / (1e3 * 60 * 60 * 24) : 999;
-        if (daysOld > settings.late_code_window_days) {
-          await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: "window_expired", ipHash, deviceHash });
-          return sendJson(res, 400, {
-            error: `Referral codes can only be added within ${settings.late_code_window_days} days of creating your account.`
-          });
-        }
+      const [{ count: paidCount }, { data: profile }] = await Promise.all([
+        sb.from("payments").select("*", { count: "exact", head: true }).eq("user_id", profileId).in("status", ["successful", "overpaid"]),
+        sb.from("profiles").select("created_at").eq("id", profileId).maybeSingle()
+      ]);
+      if ((paidCount || 0) > 0) {
+        await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: "already_paid", ipHash, deviceHash });
+        return sendJson(res, 400, { error: "Referral codes can only be added before your first Premium payment." });
       }
+      const createdMs = profile?.created_at ? new Date(profile.created_at).getTime() : 0;
+      const ageMs = createdMs ? Math.max(0, Date.now() - createdMs) : Number.POSITIVE_INFINITY;
+      const IN_FLIGHT_SIGNUP_WINDOW_MS = 15 * 60 * 1e3;
+      const lateWindowMs = Math.max(0, settings.late_code_window_days) * 24 * 60 * 60 * 1e3;
+      const allowedWindowMs = Math.max(IN_FLIGHT_SIGNUP_WINDOW_MS, lateWindowMs);
+      if (ageMs > allowedWindowMs) {
+        await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: "window_expired", ipHash, deviceHash });
+        return sendJson(res, 400, {
+          error: `Referral codes can only be added within ${settings.late_code_window_days} days of creating your account.`
+        });
+      }
+      const effectiveSource = ageMs > IN_FLIGHT_SIGNUP_WINDOW_MS ? "late_add" : source;
       const { data: codeRow } = await sb.from("referral_codes").select("id, user_id, code, is_active").ilike("code", code).maybeSingle();
       if (!codeRow) {
         await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: "not_found", ipHash, deviceHash });
@@ -8113,7 +8219,7 @@ async function handler33(req, res) {
         referrer_user_id: codeRow.user_id,
         referral_code_id: codeRow.id,
         code_used: codeRow.code,
-        attribution_source: source,
+        attribution_source: effectiveSource,
         device_fingerprint_hash: deviceHash,
         ip_hash: ipHash
       }).select("id, code_used, attribution_source, locked_at").single();
@@ -8307,9 +8413,16 @@ async function handler34(req, res) {
   const adminProfileId = await resolveSupabaseProfileId(admin);
   try {
     if (path4.endsWith("/export-payouts-csv") && req.method === "GET") {
-      const statusFilter = parsedUrl.searchParams.get("status") || "approved";
+      const ALLOWED_PAYOUT_STATUSES = /* @__PURE__ */ new Set(["all", "requested", "approved", "paid", "rejected", "cancelled"]);
+      const rawStatus = (parsedUrl.searchParams.get("status") || "approved").trim().toLowerCase();
+      if (!ALLOWED_PAYOUT_STATUSES.has(rawStatus)) {
+        return sendJson(res, 400, {
+          error: "Invalid status filter. Allowed values: requested, approved, paid, rejected, cancelled, all."
+        });
+      }
+      const statusFilter = rawStatus;
       let query = sb.from("payouts").select("*, profiles:ambassador_user_id(full_name, email)").order("requested_at", { ascending: false });
-      if (statusFilter && statusFilter !== "all") {
+      if (statusFilter !== "all") {
         query = query.eq("status", statusFilter);
       }
       const { data, error } = await query.limit(500);
@@ -8493,24 +8606,36 @@ async function handler34(req, res) {
         if (body.vanity_code !== void 0) {
           const vanity = normalizeReferralCode(body.vanity_code);
           if (!vanity) {
+            await sb.from("referral_codes").update({ is_active: false }).eq("user_id", existing.user_id).eq("is_vanity", true);
             updates.vanity_code = null;
           } else {
             if (!isValidReferralCodeFormat(vanity)) {
               return sendJson(res, 400, { error: "Vanity code must be 4\u201332 uppercase letters, digits, or hyphens (e.g. MSSN-LOKOJA)." });
             }
-            const { data: taken } = await sb.from("referral_codes").select("id, user_id").ilike("code", vanity).maybeSingle();
+            const { data: taken } = await sb.from("referral_codes").select("id, user_id, is_active, is_vanity").ilike("code", vanity).maybeSingle();
             if (taken && taken.user_id !== existing.user_id) {
               return sendJson(res, 409, { error: `Vanity code ${vanity} is already taken.` });
             }
-            if (!taken) {
-              await sb.from("referral_codes").update({ is_active: false }).eq("user_id", existing.user_id).eq("is_vanity", true);
-              await sb.from("referral_codes").insert({
+            await sb.from("referral_codes").update({ is_active: false }).eq("user_id", existing.user_id).eq("is_vanity", true).neq("code", vanity);
+            if (taken) {
+              if (!taken.is_active) {
+                const { error: reactivateErr } = await sb.from("referral_codes").update({ is_active: true }).eq("id", taken.id);
+                if (reactivateErr) throw reactivateErr;
+              }
+            } else {
+              const { error: insertCodeErr } = await sb.from("referral_codes").insert({
                 user_id: existing.user_id,
                 code: vanity,
                 is_vanity: true,
                 is_active: true,
                 created_by: adminProfileId
               });
+              if (insertCodeErr) {
+                if (insertCodeErr.code === "23505") {
+                  return sendJson(res, 409, { error: `Vanity code ${vanity} is already taken.` });
+                }
+                throw insertCodeErr;
+              }
             }
             updates.vanity_code = vanity;
           }
@@ -8556,8 +8681,29 @@ async function handler34(req, res) {
         const notes = String(body.admin_notes || "").trim().slice(0, 240);
         const { data: payout } = await sb.from("payouts").select("*").eq("id", payoutId).maybeSingle();
         if (!payout) return sendJson(res, 404, { error: "Payout not found." });
+        const verifyLinkedCommissions = async () => {
+          const { data: linked, error: linkErr } = await sb.from("commissions").select("id, status, commission_amount_kobo").eq("payout_id", payoutId);
+          if (linkErr) throw linkErr;
+          const rows = linked || [];
+          const availableRows = rows.filter((c) => c.status === "available");
+          const availableSumKobo = availableRows.reduce(
+            (sum, c) => sum + Number(c.commission_amount_kobo || 0),
+            0
+          );
+          const hasInvalidLinked = rows.some((c) => c.status !== "available");
+          return {
+            matches: !hasInvalidLinked && availableSumKobo > 0 && availableSumKobo === Number(payout.amount_kobo),
+            availableSumKobo
+          };
+        };
         if (payoutAction === "approve") {
           if (payout.status !== "requested") return sendJson(res, 400, { error: "Only requested payouts can be approved." });
+          const check = await verifyLinkedCommissions();
+          if (!check.matches) {
+            return sendJson(res, 409, {
+              error: `Linked available commissions (\u20A6${(check.availableSumKobo / 100).toFixed(2)}) no longer match this payout request (\u20A6${(Number(payout.amount_kobo) / 100).toFixed(2)}). Reject this stale payout so the ambassador can request the updated balance.`
+            });
+          }
           const { data, error } = await sb.from("payouts").update({
             status: "approved",
             approved_by: adminProfileId,
@@ -8582,6 +8728,12 @@ async function handler34(req, res) {
           }
           if (!payout.is_donation && !transferRef) {
             return sendJson(res, 400, { error: "Please enter the bank transfer reference before marking paid." });
+          }
+          const check = await verifyLinkedCommissions();
+          if (!check.matches) {
+            return sendJson(res, 409, {
+              error: `Cannot mark paid: available linked commissions (\u20A6${(check.availableSumKobo / 100).toFixed(2)}) do not match payout amount (\u20A6${(Number(payout.amount_kobo) / 100).toFixed(2)}), likely due to a reversed commission. Reject this payout instead.`
+            });
           }
           const nowIso = (/* @__PURE__ */ new Date()).toISOString();
           const { data, error } = await sb.from("payouts").update({

@@ -29,7 +29,9 @@ import { getChapters } from './lib/api';
 import {
   captureReferralCodeFromUrl,
   getPendingReferralCode,
+  getPendingReferralSource,
   clearPendingReferralCode,
+  isTerminalReferralAttributionError,
   attributeReferralCode,
   fetchPublicReferralConfig,
 } from './lib/referrals';
@@ -41,7 +43,7 @@ import { AdhanSchedulerOverlay } from './components/AdhanSchedulerOverlay';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { Sun, Moon } from 'lucide-react';
 
-/** Captures ?ref=CODE across any landing route and attributes it after email or Google OAuth sign-in. */
+/** Captures ?ref=CODE across any landing route and attributes/retries pending codes after sign-in. */
 function ReferralCaptureBridge() {
   const { user, role } = useAuth();
   const location = useLocation();
@@ -60,28 +62,40 @@ function ReferralCaptureBridge() {
     attemptedRef.current = attemptKey;
 
     let cancelled = false;
-    (async () => {
-      try {
-        const cfg = await fetchPublicReferralConfig();
+    const source = getPendingReferralSource();
+
+    const runWithRetry = async () => {
+      const delays = [0, 1500, 3500];
+      for (let i = 0; i < delays.length; i++) {
         if (cancelled) return;
-        if (!cfg?.config?.referrals_enabled && role !== 'admin') return;
-        await attributeReferralCode(pending, 'google_oauth');
-        clearPendingReferralCode();
-      } catch (err: any) {
-        const msg = String(err?.message || '').toLowerCase();
-        // Clear terminal rejections so we don't retry forever
-        if (
-          msg.includes('already') ||
-          msg.includes('yourself') ||
-          msg.includes('does not exist') ||
-          msg.includes('suspended') ||
-          msg.includes('same device') ||
-          msg.includes('invalid')
-        ) {
+        if (delays[i] > 0) {
+          await new Promise((r) => setTimeout(r, delays[i]));
+          if (cancelled) return;
+        }
+        try {
+          const cfg = await fetchPublicReferralConfig();
+          if (cancelled) return;
+          if (cfg && !cfg.config?.referrals_enabled && role !== 'admin') {
+            return;
+          }
+          await attributeReferralCode(pending, source);
           clearPendingReferralCode();
+          return;
+        } catch (err: any) {
+          if (isTerminalReferralAttributionError(err?.message)) {
+            clearPendingReferralCode();
+            return;
+          }
+          // Transient error or config still unavailable: continue to next retry
         }
       }
-    })();
+      // Allow a subsequent navigation/session update to re-attempt if still pending
+      if (!cancelled) {
+        attemptedRef.current = '';
+      }
+    };
+
+    void runWithRetry();
 
     return () => {
       cancelled = true;

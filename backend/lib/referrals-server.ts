@@ -65,14 +65,55 @@ export function generateSafeReferralCode(length = 8): string {
   return out;
 }
 
-let fallbackHashSalt: string | null = null;
+let warnedMissingHashSalt = false;
 function getHashSalt(): string {
   const configured = process.env.REFERRAL_HASH_SALT || process.env.AUTH_SECRET;
   if (configured && configured.trim()) return configured.trim();
-  if (!fallbackHashSalt) {
-    fallbackHashSalt = crypto.randomBytes(32).toString('hex');
+
+  const isDeployed = Boolean(process.env.VERCEL || process.env.NODE_ENV === 'production');
+  const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+
+  if (isDeployed) {
+    if (serviceKey) {
+      if (!warnedMissingHashSalt) {
+        warnedMissingHashSalt = true;
+        console.error(
+          '[referrals] SECURITY WARNING: REFERRAL_HASH_SALT (or AUTH_SECRET) is not set. Set REFERRAL_HASH_SALT in environment variables; using deterministic domain-separated service salt until configured.'
+        );
+      }
+      return crypto
+        .createHmac('sha256', serviceKey)
+        .update('nooraya:referral-privacy-salt:v1')
+        .digest('hex');
+    }
+    throw new Error('REFERRAL_HASH_SALT (or AUTH_SECRET) must be configured in production.');
   }
-  return fallbackHashSalt;
+
+  if (!warnedMissingHashSalt && process.env.NODE_ENV !== 'test') {
+    warnedMissingHashSalt = true;
+    console.warn('[referrals] Using deterministic local-dev privacy hash salt because REFERRAL_HASH_SALT is unset.');
+  }
+  return 'nooraya-local-dev-hash-salt-v1';
+}
+
+export function isProductionRuntime(): boolean {
+  return Boolean(process.env.VERCEL || process.env.NODE_ENV === 'production');
+}
+
+export function isValidFlutterwaveKey(key: string | null | undefined): key is string {
+  if (typeof key !== 'string') return false;
+  const trimmed = key.trim().replace(/^['"]|['"]$/g, '');
+  if (!trimmed) return false;
+  return !trimmed.toLowerCase().includes('placeholder');
+}
+
+/**
+ * Unverified/simulated payments are strictly disallowed in production and require
+ * an explicit opt-in flag (`ALLOW_UNVERIFIED_TEST_PAYMENTS=true`) locally.
+ */
+export function isUnverifiedTestModeAllowed(): boolean {
+  if (isProductionRuntime()) return false;
+  return process.env.ALLOW_UNVERIFIED_TEST_PAYMENTS === 'true';
 }
 
 export function hashPrivacySignal(value: string | null | undefined): string | null {
@@ -171,23 +212,31 @@ export function extractFlutterwaveFeeAndSettlement(
   const hasAppFee = rawAppFee !== undefined && rawAppFee !== null && Number.isFinite(Number(rawAppFee)) && Number(rawAppFee) >= 0;
   const hasSettled = rawSettled !== undefined && rawSettled !== null && Number.isFinite(Number(rawSettled)) && Number(rawSettled) >= 0;
 
-  const amountSettledKobo = hasSettled ? nairaToKobo(rawSettled) : null;
+  const rawSettledKobo = hasSettled ? nairaToKobo(rawSettled) : null;
+  // Bound settled amount to [0, grossKobo] so currency/rounding anomalies never inflate net above gross
+  const amountSettledKobo =
+    rawSettledKobo !== null && rawSettledKobo >= 0 && rawSettledKobo <= grossKobo
+      ? rawSettledKobo
+      : null;
   let appFeeKobo: number;
 
   if (hasAppFee && Number(rawAppFee) > 0) {
-    appFeeKobo = nairaToKobo(rawAppFee);
-  } else if (amountSettledKobo !== null && amountSettledKobo <= grossKobo) {
-    appFeeKobo = grossKobo - amountSettledKobo;
+    appFeeKobo = Math.min(grossKobo, nairaToKobo(rawAppFee));
+  } else if (amountSettledKobo !== null) {
+    appFeeKobo = Math.max(0, grossKobo - amountSettledKobo);
   } else {
-    appFeeKobo = estimateFlutterwaveLocalFeeKobo(
+    appFeeKobo = Math.min(
       grossKobo,
-      settings.default_flw_fee_bps,
-      settings.default_vat_bps
+      estimateFlutterwaveLocalFeeKobo(
+        grossKobo,
+        settings.default_flw_fee_bps,
+        settings.default_vat_bps
+      )
     );
   }
 
   const netKobo =
-    amountSettledKobo !== null && amountSettledKobo <= grossKobo
+    amountSettledKobo !== null
       ? amountSettledKobo
       : Math.max(0, grossKobo - appFeeKobo);
 

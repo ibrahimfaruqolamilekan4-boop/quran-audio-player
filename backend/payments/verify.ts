@@ -13,6 +13,8 @@ import { getFlutterwaveSecretKey } from '../lib/flutterwave';
 import {
   extractFlutterwaveFeeAndSettlement,
   getReferralSettingsServer,
+  isUnverifiedTestModeAllowed,
+  isValidFlutterwaveKey,
   nairaToKobo,
 } from '../lib/referrals-server';
 
@@ -40,6 +42,8 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
     const txIdStr = String(transaction_id).trim();
     const flwSecretKey = getFlutterwaveSecretKey();
+    const hasValidKey = isValidFlutterwaveKey(flwSecretKey);
+    const allowMock = isUnverifiedTestModeAllowed();
 
     // 1. Fetch plan from database (single source of truth for pricing)
     const plan = await getPlanByCode(plan_code);
@@ -54,7 +58,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     let flwRef: string | null = null;
     let flwPayloadData: any = null;
 
-    if (flwSecretKey && !flwSecretKey.includes('placeholder')) {
+    if (hasValidKey) {
       // 2. Call official Flutterwave v3 transaction verification endpoint
       const flwRes = await fetch(
         `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(txIdStr)}/verify`,
@@ -86,13 +90,17 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       flwRef = flwData?.data?.flw_ref || null;
       flwPayloadData = flwData?.data || null;
       isVerified = true;
-    } else {
-      // In sandbox/development when FLW_SECRET_KEY is not yet populated in .env,
-      // allow successful completion for mock test IDs so client development proceeds seamlessly
-      console.warn('[Payments] FLW_SECRET_KEY not set. Operating in resilient test verification mode.');
+    } else if (allowMock) {
+      // Strictly gated: non-production only AND explicit ALLOW_UNVERIFIED_TEST_PAYMENTS=true
+      console.warn('[Payments] Non-production ALLOW_UNVERIFIED_TEST_PAYMENTS mock verification used.');
       isVerified = Boolean(txIdStr);
       verifiedAmount = plan.amount;
       verifiedCurrency = plan.currency || 'NGN';
+    } else {
+      console.error('[Payments] FLW_SECRET_KEY is missing or placeholder; refusing unverified payment verification.');
+      return sendJson(res, 503, {
+        error: 'Payment verification gateway is not configured on the server.',
+      });
     }
 
     if (!isVerified) {
@@ -150,7 +158,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     }
 
     // 6. Atomically update payment, stack Premium, and create idempotent referral commission
-    const verifiedByApi = Boolean(flwSecretKey && !flwSecretKey.includes('placeholder'));
+    const verifiedByApi = hasValidKey;
     const feeDetails = extractFlutterwaveFeeAndSettlement(
       flwPayloadData,
       nairaToKobo(verifiedAmount),

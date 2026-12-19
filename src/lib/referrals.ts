@@ -8,7 +8,10 @@
 import { appApi } from './api';
 
 const PENDING_REF_KEY = 'nooraya_pending_ref_code_v1';
+const PENDING_REF_SOURCE_KEY = 'nooraya_pending_ref_source_v1';
 const DEVICE_ID_KEY = 'nooraya_device_signal_v1';
+
+export type PendingReferralSource = 'link' | 'typed' | 'google_oauth';
 
 export interface PublicReferralConfig {
   referrals_enabled: boolean;
@@ -191,6 +194,25 @@ export function getOrCreateDeviceSignal(): string {
   }
 }
 
+export function savePendingReferralCode(
+  code: string,
+  source: PendingReferralSource = 'typed'
+): string | null {
+  if (typeof window === 'undefined') return null;
+  const normalized = String(code || '').trim().toUpperCase().replace(/\s+/g, '');
+  if (!normalized) {
+    clearPendingReferralCode();
+    return null;
+  }
+  try {
+    localStorage.setItem(PENDING_REF_KEY, normalized);
+    sessionStorage.setItem(PENDING_REF_KEY, normalized);
+    localStorage.setItem(PENDING_REF_SOURCE_KEY, source);
+    sessionStorage.setItem(PENDING_REF_SOURCE_KEY, source);
+  } catch {}
+  return normalized;
+}
+
 /**
  * Captures `?ref=CODE` from the URL and stores it so it survives page navigation
  * and Google OAuth redirects.
@@ -201,10 +223,7 @@ export function captureReferralCodeFromUrl(): string | null {
     const params = new URLSearchParams(window.location.search);
     const raw = params.get('ref');
     if (raw && raw.trim()) {
-      const normalized = raw.trim().toUpperCase().replace(/\s+/g, '');
-      localStorage.setItem(PENDING_REF_KEY, normalized);
-      sessionStorage.setItem(PENDING_REF_KEY, normalized);
-      return normalized;
+      return savePendingReferralCode(raw, 'link');
     }
   } catch {}
   return getPendingReferralCode();
@@ -219,12 +238,39 @@ export function getPendingReferralCode(): string | null {
   }
 }
 
+export function getPendingReferralSource(): PendingReferralSource {
+  if (typeof window === 'undefined') return 'google_oauth';
+  try {
+    const val = sessionStorage.getItem(PENDING_REF_SOURCE_KEY) || localStorage.getItem(PENDING_REF_SOURCE_KEY);
+    if (val === 'link' || val === 'typed' || val === 'google_oauth') return val;
+  } catch {}
+  return 'google_oauth';
+}
+
 export function clearPendingReferralCode(): void {
   if (typeof window === 'undefined') return;
   try {
     localStorage.removeItem(PENDING_REF_KEY);
     sessionStorage.removeItem(PENDING_REF_KEY);
+    localStorage.removeItem(PENDING_REF_SOURCE_KEY);
+    sessionStorage.removeItem(PENDING_REF_SOURCE_KEY);
   } catch {}
+}
+
+export function isTerminalReferralAttributionError(message: string | undefined | null): boolean {
+  const msg = String(message || '').toLowerCase();
+  if (!msg || msg.includes('not ready') || msg.includes('try again')) return false;
+  return (
+    msg.includes('already') ||
+    msg.includes('yourself') ||
+    msg.includes('does not exist') ||
+    msg.includes('no longer active') ||
+    msg.includes('suspended') ||
+    msg.includes('same device') ||
+    msg.includes('invalid') ||
+    msg.includes('within ') ||
+    msg.includes('before your first')
+  );
 }
 
 export async function fetchPublicReferralConfig(): Promise<{
