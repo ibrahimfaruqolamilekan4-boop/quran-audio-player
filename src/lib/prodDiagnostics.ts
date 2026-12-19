@@ -559,6 +559,15 @@ export function installGlobalProdDiagnostics(): void {
 
   // Global production error tracking (Sentry-compatible breadcrumb & error capture)
   window.addEventListener('error', (event) => {
+    // Ignore opaque cross-origin "Script error." masked by browsers (e.g., third-party ad/checkout scripts)
+    if (
+      event.message === 'Script error.' &&
+      !event.filename &&
+      !event.lineno &&
+      !event.colno
+    ) {
+      return;
+    }
     recordDiagEvent({
       category: 'error',
       event: 'WINDOW_UNCAUGHT_ERROR',
