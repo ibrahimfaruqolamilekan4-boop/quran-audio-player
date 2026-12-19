@@ -35,13 +35,20 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   try {
     // 1. GET /api/admin/referrals/export-payouts-csv
     if (path.endsWith('/export-payouts-csv') && req.method === 'GET') {
-      const statusFilter = parsedUrl.searchParams.get('status') || 'approved';
+      const ALLOWED_PAYOUT_STATUSES = new Set(['all', 'requested', 'approved', 'paid', 'rejected', 'cancelled']);
+      const rawStatus = (parsedUrl.searchParams.get('status') || 'approved').trim().toLowerCase();
+      if (!ALLOWED_PAYOUT_STATUSES.has(rawStatus)) {
+        return sendJson(res, 400, {
+          error: 'Invalid status filter. Allowed values: requested, approved, paid, rejected, cancelled, all.',
+        });
+      }
+      const statusFilter = rawStatus;
       let query = sb
         .from('payouts')
         .select('*, profiles:ambassador_user_id(full_name, email)')
         .order('requested_at', { ascending: false });
 
-      if (statusFilter && statusFilter !== 'all') {
+      if (statusFilter !== 'all') {
         query = query.eq('status', statusFilter);
       }
 
@@ -255,34 +262,56 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         if (body.vanity_code !== undefined) {
           const vanity = normalizeReferralCode(body.vanity_code);
           if (!vanity) {
+            await sb
+              .from('referral_codes')
+              .update({ is_active: false })
+              .eq('user_id', existing.user_id)
+              .eq('is_vanity', true);
             updates.vanity_code = null;
           } else {
             if (!isValidReferralCodeFormat(vanity)) {
               return sendJson(res, 400, { error: 'Vanity code must be 4–32 uppercase letters, digits, or hyphens (e.g. MSSN-LOKOJA).' });
             }
-            // Check uniqueness in referral_codes
             const { data: taken } = await sb
               .from('referral_codes')
-              .select('id, user_id')
+              .select('id, user_id, is_active, is_vanity')
               .ilike('code', vanity)
               .maybeSingle();
             if (taken && taken.user_id !== existing.user_id) {
               return sendJson(res, 409, { error: `Vanity code ${vanity} is already taken.` });
             }
-            if (!taken) {
-              // Deactivate any previous vanity codes for this user
-              await sb
-                .from('referral_codes')
-                .update({ is_active: false })
-                .eq('user_id', existing.user_id)
-                .eq('is_vanity', true);
-              await sb.from('referral_codes').insert({
+
+            // Deactivate any other vanity codes owned by this user
+            await sb
+              .from('referral_codes')
+              .update({ is_active: false })
+              .eq('user_id', existing.user_id)
+              .eq('is_vanity', true)
+              .neq('code', vanity);
+
+            if (taken) {
+              // Ensure the existing row belonging to this user is active
+              if (!taken.is_active) {
+                const { error: reactivateErr } = await sb
+                  .from('referral_codes')
+                  .update({ is_active: true })
+                  .eq('id', taken.id);
+                if (reactivateErr) throw reactivateErr;
+              }
+            } else {
+              const { error: insertCodeErr } = await sb.from('referral_codes').insert({
                 user_id: existing.user_id,
                 code: vanity,
                 is_vanity: true,
                 is_active: true,
                 created_by: adminProfileId,
               });
+              if (insertCodeErr) {
+                if (insertCodeErr.code === '23505') {
+                  return sendJson(res, 409, { error: `Vanity code ${vanity} is already taken.` });
+                }
+                throw insertCodeErr;
+              }
             }
             updates.vanity_code = vanity;
           }
@@ -344,8 +373,34 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         const { data: payout } = await sb.from('payouts').select('*').eq('id', payoutId).maybeSingle();
         if (!payout) return sendJson(res, 404, { error: 'Payout not found.' });
 
+        // Verify linked available commissions still match the payout snapshot (prevents overpayment after refunds)
+        const verifyLinkedCommissions = async () => {
+          const { data: linked, error: linkErr } = await sb
+            .from('commissions')
+            .select('id, status, commission_amount_kobo')
+            .eq('payout_id', payoutId);
+          if (linkErr) throw linkErr;
+          const rows = linked || [];
+          const availableRows = rows.filter((c: any) => c.status === 'available');
+          const availableSumKobo = availableRows.reduce(
+            (sum: number, c: any) => sum + Number(c.commission_amount_kobo || 0),
+            0
+          );
+          const hasInvalidLinked = rows.some((c: any) => c.status !== 'available');
+          return {
+            matches: !hasInvalidLinked && availableSumKobo > 0 && availableSumKobo === Number(payout.amount_kobo),
+            availableSumKobo,
+          };
+        };
+
         if (payoutAction === 'approve') {
           if (payout.status !== 'requested') return sendJson(res, 400, { error: 'Only requested payouts can be approved.' });
+          const check = await verifyLinkedCommissions();
+          if (!check.matches) {
+            return sendJson(res, 409, {
+              error: `Linked available commissions (₦${(check.availableSumKobo / 100).toFixed(2)}) no longer match this payout request (₦${(Number(payout.amount_kobo) / 100).toFixed(2)}). Reject this stale payout so the ambassador can request the updated balance.`,
+            });
+          }
           const { data, error } = await sb
             .from('payouts')
             .update({
@@ -376,6 +431,12 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           }
           if (!payout.is_donation && !transferRef) {
             return sendJson(res, 400, { error: 'Please enter the bank transfer reference before marking paid.' });
+          }
+          const check = await verifyLinkedCommissions();
+          if (!check.matches) {
+            return sendJson(res, 409, {
+              error: `Cannot mark paid: available linked commissions (₦${(check.availableSumKobo / 100).toFixed(2)}) do not match payout amount (₦${(Number(payout.amount_kobo) / 100).toFixed(2)}), likely due to a reversed commission. Reject this payout instead.`,
+            });
           }
           const nowIso = new Date().toISOString();
           const { data, error } = await sb

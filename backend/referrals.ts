@@ -334,27 +334,32 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         return sendJson(res, 409, { error: `Your account is already linked to referral code ${existingRef.code_used}.` });
       }
 
-      // For late add, block if user has already paid or past the allowed days window
-      if (source === 'late_add') {
-        const [{ count: paidCount }, { data: profile }] = await Promise.all([
-          sb.from('payments').select('*', { count: 'exact', head: true }).eq('user_id', profileId).in('status', ['successful', 'overpaid']),
-          sb.from('profiles').select('created_at').eq('id', profileId).maybeSingle(),
-        ]);
+      // Universal server-side eligibility checks (never let client `source` bypass payment/window rules)
+      const [{ count: paidCount }, { data: profile }] = await Promise.all([
+        sb.from('payments').select('*', { count: 'exact', head: true }).eq('user_id', profileId).in('status', ['successful', 'overpaid']),
+        sb.from('profiles').select('created_at').eq('id', profileId).maybeSingle(),
+      ]);
 
-        if ((paidCount || 0) > 0) {
-          await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: 'already_paid', ipHash, deviceHash });
-          return sendJson(res, 400, { error: 'Referral codes can only be added before your first Premium payment.' });
-        }
-
-        const createdMs = profile?.created_at ? new Date(profile.created_at).getTime() : 0;
-        const daysOld = createdMs ? (Date.now() - createdMs) / (1000 * 60 * 60 * 24) : 999;
-        if (daysOld > settings.late_code_window_days) {
-          await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: 'window_expired', ipHash, deviceHash });
-          return sendJson(res, 400, {
-            error: `Referral codes can only be added within ${settings.late_code_window_days} days of creating your account.`,
-          });
-        }
+      if ((paidCount || 0) > 0) {
+        await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: 'already_paid', ipHash, deviceHash });
+        return sendJson(res, 400, { error: 'Referral codes can only be added before your first Premium payment.' });
       }
+
+      const createdMs = profile?.created_at ? new Date(profile.created_at).getTime() : 0;
+      const ageMs = createdMs ? Math.max(0, Date.now() - createdMs) : Number.POSITIVE_INFINITY;
+      const IN_FLIGHT_SIGNUP_WINDOW_MS = 15 * 60 * 1000; // 15 minutes for signup/OAuth redirect completion
+      const lateWindowMs = Math.max(0, settings.late_code_window_days) * 24 * 60 * 60 * 1000;
+      const allowedWindowMs = Math.max(IN_FLIGHT_SIGNUP_WINDOW_MS, lateWindowMs);
+
+      if (ageMs > allowedWindowMs) {
+        await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: 'window_expired', ipHash, deviceHash });
+        return sendJson(res, 400, {
+          error: `Referral codes can only be added within ${settings.late_code_window_days} days of creating your account.`,
+        });
+      }
+
+      // Override claimed source if account is past the initial in-flight signup window
+      const effectiveSource = ageMs > IN_FLIGHT_SIGNUP_WINDOW_MS ? 'late_add' : source;
 
       // Resolve code owner
       const { data: codeRow } = await sb
@@ -415,7 +420,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           referrer_user_id: codeRow.user_id,
           referral_code_id: codeRow.id,
           code_used: codeRow.code,
-          attribution_source: source,
+          attribution_source: effectiveSource,
           device_fingerprint_hash: deviceHash,
           ip_hash: ipHash,
         })

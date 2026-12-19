@@ -13,6 +13,8 @@ import { getFlutterwaveSecretKey } from '../lib/flutterwave';
 import {
   extractFlutterwaveFeeAndSettlement,
   getReferralSettingsServer,
+  isUnverifiedTestModeAllowed,
+  isValidFlutterwaveKey,
   nairaToKobo,
 } from '../lib/referrals-server';
 
@@ -50,6 +52,13 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
     // 2. Query Flutterwave API by tx_ref to verify if transfer completed
     const flwSecretKey = getFlutterwaveSecretKey();
+    const hasValidKey = isValidFlutterwaveKey(flwSecretKey);
+    const allowMock = isUnverifiedTestModeAllowed();
+
+    if (!hasValidKey && !allowMock) {
+      return sendJson(res, 503, { error: 'Payment verification gateway is not configured on the server.' });
+    }
+
     let isSuccess = false;
     let flwTxId: string | undefined = undefined;
     let flwRef: string | undefined = undefined;
@@ -57,7 +66,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     let verifiedByApi = false;
     let flwPayloadData: any = null;
 
-    if (flwSecretKey && !flwSecretKey.includes('placeholder')) {
+    if (hasValidKey) {
       try {
         const flwRes = await fetch(
           `https://api.flutterwave.com/v3/transactions/verify-by-reference?tx_ref=${encodeURIComponent(txRef)}`,
@@ -88,9 +97,9 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       }
     }
 
-    // Test simulation fallback when no live secret key is available
+    // Test simulation fallback strictly gated to non-production + ALLOW_UNVERIFIED_TEST_PAYMENTS=true
     const forceSimulate = parsedUrl.searchParams.get('simulate') === 'true';
-    if (!isSuccess && (!flwSecretKey || flwSecretKey.includes('placeholder')) && forceSimulate) {
+    if (!isSuccess && !hasValidKey && allowMock && forceSimulate) {
       isSuccess = true;
       amountPaid = payment.amount;
     }

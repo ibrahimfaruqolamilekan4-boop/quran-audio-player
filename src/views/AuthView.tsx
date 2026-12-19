@@ -20,9 +20,13 @@ import {
 import {
   captureReferralCodeFromUrl,
   clearPendingReferralCode,
+  getPendingReferralSource,
+  isTerminalReferralAttributionError,
+  savePendingReferralCode,
   validateReferralCode,
   attributeReferralCode,
   fetchPublicReferralConfig,
+  type PendingReferralSource,
 } from '../lib/referrals';
 
 export function AuthView() {
@@ -34,11 +38,11 @@ export function AuthView() {
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
-  // Optional Referral Code state (collapsed unless ?ref= is present)
+  // Optional Referral Code state (collapsed unless ?ref= or stored pending code is present)
   const [referralsActive, setReferralsActive] = useState(false);
   const [showRefField, setShowRefField] = useState(false);
   const [refCode, setRefCode] = useState('');
-  const [refSource, setRefSource] = useState<'link' | 'typed' | 'google_oauth'>('typed');
+  const [refSource, setRefSource] = useState<PendingReferralSource>('typed');
   const [refFeedback, setRefFeedback] = useState<{ valid: boolean; message: string } | null>(null);
   const [validatingRef, setValidatingRef] = useState(false);
 
@@ -46,12 +50,16 @@ export function AuthView() {
   const navigate = useNavigate();
 
   useEffect(() => {
+    const hasUrlRef = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('ref');
     const captured = captureReferralCodeFromUrl();
     if (captured) {
+      const savedSource = getPendingReferralSource();
       setRefCode(captured);
-      setRefSource('link');
+      setRefSource(hasUrlRef ? 'link' : savedSource);
       setShowRefField(true);
-      setIsLogin(false);
+      if (hasUrlRef || savedSource === 'link') {
+        setIsLogin(false);
+      }
     }
     fetchPublicReferralConfig()
       .then((res) => {
@@ -93,13 +101,20 @@ export function AuthView() {
       if (isLogin) {
         await login(email, password);
       } else {
+        const cleanRef = refCode.trim().toUpperCase().replace(/\s+/g, '');
+        if (cleanRef) {
+          savePendingReferralCode(cleanRef, refSource);
+        }
         await signup(email, password, name || email.split('@')[0]);
-        const cleanRef = refCode.trim().toUpperCase();
-        if (cleanRef && referralsActive) {
+        if (cleanRef) {
           try {
             await attributeReferralCode(cleanRef, refSource);
             clearPendingReferralCode();
-          } catch (refErr) {
+          } catch (refErr: any) {
+            // Only discard on terminal rejection; leave stored for ReferralCaptureBridge retry on transient races
+            if (isTerminalReferralAttributionError(refErr?.message)) {
+              clearPendingReferralCode();
+            }
             console.warn('Referral attribution notice:', refErr);
           }
         }
@@ -289,7 +304,7 @@ export function AuthView() {
                 )}
               </div>
 
-              {!isLogin && referralsActive && (
+              {!isLogin && (referralsActive || Boolean(refCode)) && (
                 <div className="pt-1">
                   <button
                     type="button"
@@ -307,9 +322,15 @@ export function AuthView() {
                           type="text"
                           value={refCode}
                           onChange={(e) => {
-                            setRefCode(e.target.value.toUpperCase());
+                            const nextVal = e.target.value.toUpperCase();
+                            setRefCode(nextVal);
                             setRefSource('typed');
                             setRefFeedback(null);
+                            if (nextVal.trim()) {
+                              savePendingReferralCode(nextVal, 'typed');
+                            } else {
+                              clearPendingReferralCode();
+                            }
                           }}
                           className="flex-1 bg-[#030610] border border-white/[0.1] rounded-2xl px-4 py-2.5 text-xs text-white font-mono uppercase placeholder-slate-600 focus:outline-none focus:border-teal-400"
                           placeholder="e.g. K7MP4Q2X or MSSN-LOKOJA"

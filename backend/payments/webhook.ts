@@ -16,6 +16,8 @@ import { getFlutterwaveSecretKey, getFlutterwaveWebhookHash } from '../lib/flutt
 import {
   extractFlutterwaveFeeAndSettlement,
   getReferralSettingsServer,
+  isUnverifiedTestModeAllowed,
+  isValidFlutterwaveKey,
   nairaToKobo,
 } from '../lib/referrals-server';
 
@@ -30,13 +32,14 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     return sendJson(res, 405, { error: 'Method not allowed' });
   }
 
-  // 1. Verify webhook signature hash against FLW_WEBHOOK_HASH (fail closed in production)
+  // 1. Verify webhook signature hash against FLW_WEBHOOK_HASH (fail closed unless explicitly local unsigned test)
   const secretHash = getFlutterwaveWebhookHash();
   const signature = String(req.headers['verif-hash'] || '').trim();
-  const isProd = Boolean(process.env.VERCEL || process.env.NODE_ENV === 'production');
+  const allowUnsignedLocal =
+    isUnverifiedTestModeAllowed() && process.env.ALLOW_UNSIGNED_WEBHOOK_LOCAL === 'true';
 
-  if (!secretHash && isProd) {
-    console.error('[flw-webhook] FLW_WEBHOOK_HASH is missing in production; rejecting webhook.');
+  if (!secretHash && !allowUnsignedLocal) {
+    console.error('[flw-webhook] FLW_WEBHOOK_HASH is missing; rejecting webhook.');
     return sendJson(res, 500, { error: 'Webhook verification secret is not configured.' });
   }
 
@@ -44,6 +47,10 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     console.warn('[flw-webhook] Signature mismatch received');
     return sendJson(res, 401, { error: 'Invalid webhook signature hash.' });
   }
+
+  const flwSecretKey = getFlutterwaveSecretKey();
+  const hasValidKey = isValidFlutterwaveKey(flwSecretKey);
+  const allowMock = isUnverifiedTestModeAllowed();
 
   try {
     const payload = (await readJson(req)) as any;
@@ -54,20 +61,90 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       return sendJson(res, 200, { received: true, ignored: true });
     }
 
-    // 1b. Handle refunds & chargebacks -> reverse any pending/available commission automatically
+    // 1b. Handle refunds & chargebacks -> verify with Flutterwave API before reversing commissions
     if (
       event.includes('refund') ||
       event.includes('chargeback') ||
       String(data.status || '').toLowerCase() === 'refunded'
     ) {
-      const txRef = String(data.tx_ref || data.transaction_ref || '');
-      if (txRef) {
-        const reversalStatus = event.includes('chargeback') ? 'chargeback' : 'refunded';
-        const reason = event || 'flutterwave_refund_webhook';
-        const result = await reversePaymentCommissionByTxRef(txRef, reversalStatus, reason);
-        return sendJson(res, 200, { received: true, reversed: result.reversed, status: reversalStatus });
+      const txRef = String(data.tx_ref || data.transaction_ref || '').trim();
+      const txId = String(data.id || data.TransactionId || '').trim();
+      if (!txRef && !txId) {
+        return sendJson(res, 200, { received: true, ignored: true, warning: 'No tx_ref in refund webhook' });
       }
-      return sendJson(res, 200, { received: true, ignored: true, warning: 'No tx_ref in refund webhook' });
+
+      if (!hasValidKey && !allowMock) {
+        console.error('[flw-webhook] FLW_SECRET_KEY missing; refusing unverified refund webhook.');
+        return sendJson(res, 503, { error: 'Payment verification key not configured.' });
+      }
+
+      let resolvedTxRef = txRef;
+      let refundConfirmed = allowMock && !hasValidKey;
+
+      if (hasValidKey) {
+        const verifyUrl = txId
+          ? `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(txId)}/verify`
+          : `https://api.flutterwave.com/v3/transactions/verify-by-reference?tx_ref=${encodeURIComponent(txRef)}`;
+
+        const verifyRes = await fetch(verifyUrl, {
+          headers: {
+            Authorization: `Bearer ${flwSecretKey}`,
+            'Content-Type': 'application/json',
+          },
+        });
+
+        if (!verifyRes.ok) {
+          console.warn(`[flw-webhook] Could not API-verify refund event for tx_ref=${txRef || txId}`);
+          return sendJson(res, 502, { error: 'Could not verify refund event with Flutterwave API.' });
+        }
+
+        const verifyData = (await verifyRes.json()) as any;
+        const verifiedObj = verifyData?.data;
+        const verifiedRef = String(verifiedObj?.tx_ref || txRef).trim();
+        const verifiedStatusLower = String(verifiedObj?.status || '').toLowerCase();
+
+        if (!verifiedObj || (txRef && verifiedRef && verifiedRef !== txRef)) {
+          return sendJson(res, 400, { error: 'Refund webhook tx_ref mismatch.' });
+        }
+        resolvedTxRef = verifiedRef || txRef;
+
+        // Flutterwave marks refunded/reversed/charged-back transactions with non-successful status
+        // or records a completed refund resource for the transaction ID
+        if (['refunded', 'chargeback', 'reversed', 'cancelled', 'failed'].includes(verifiedStatusLower)) {
+          refundConfirmed = true;
+        } else if (verifiedObj?.id || txId) {
+          const checkRefundUrl = `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(
+            String(verifiedObj?.id || txId)
+          )}/refunds`;
+          const refundRes = await fetch(checkRefundUrl, {
+            headers: {
+              Authorization: `Bearer ${flwSecretKey}`,
+              'Content-Type': 'application/json',
+            },
+          }).catch(() => null);
+          if (refundRes && refundRes.ok) {
+            const refundJson = (await refundRes.json().catch(() => ({}))) as any;
+            const list = Array.isArray(refundJson?.data)
+              ? refundJson.data
+              : refundJson?.data
+              ? [refundJson.data]
+              : [];
+            refundConfirmed = list.some((r: any) =>
+              ['completed', 'successful', 'processed', 'refunded'].includes(String(r?.status || '').toLowerCase())
+            );
+          }
+        }
+      }
+
+      if (!refundConfirmed || !resolvedTxRef) {
+        console.warn(`[flw-webhook] Refund/chargeback not confirmed by Flutterwave API for tx_ref=${txRef || txId}`);
+        return sendJson(res, 409, { error: 'Refund or chargeback not confirmed with Flutterwave API.' });
+      }
+
+      const reversalStatus = event.includes('chargeback') ? 'chargeback' : 'refunded';
+      const reason = event || 'flutterwave_refund_webhook';
+      const result = await reversePaymentCommissionByTxRef(resolvedTxRef, reversalStatus, reason);
+      return sendJson(res, 200, { received: true, reversed: result.reversed, status: reversalStatus });
     }
 
     if (event !== 'charge.completed') {
@@ -95,7 +172,11 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     }
 
     // 4. Server-side verification with official Flutterwave API
-    const flwSecretKey = (process.env.FLW_SECRET_KEY || '').trim();
+    if (!hasValidKey && !allowMock) {
+      console.error('[flw-webhook] FLW_SECRET_KEY missing; refusing unverified webhook.');
+      return sendJson(res, 503, { error: 'Payment verification key not configured.' });
+    }
+
     let verifiedByApi = false;
     let verifiedStatus = String(data.status || '');
     let verifiedAmount = Number(data.amount) || 0;
@@ -104,7 +185,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     let verifiedTxRef = txRef;
     let flwVerifyPayload: any = data;
 
-    if (flwSecretKey && !flwSecretKey.includes('placeholder') && txId) {
+    if (hasValidKey && txId) {
       try {
         const verifyRes = await fetch(
           `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(txId)}/verify`,
@@ -134,7 +215,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     }
 
     // Fail closed if API verification was required and did not succeed
-    if (flwSecretKey && !flwSecretKey.includes('placeholder') && !verifiedByApi) {
+    if (hasValidKey && !verifiedByApi) {
       console.warn(`[flw-webhook] Refusing unverified webhook payload for tx_ref=${txRef}`);
       return sendJson(res, 502, { error: 'Could not verify transaction with Flutterwave API. Will retry.' });
     }

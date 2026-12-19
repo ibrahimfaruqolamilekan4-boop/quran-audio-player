@@ -172,7 +172,7 @@ BEGIN
       floor((v_fee_kobo::NUMERIC * COALESCE(v_settings.default_vat_bps, 750) + 5000) / 10000)::BIGINT;
   END IF;
 
-  IF p_amount_settled_kobo IS NOT NULL AND p_amount_settled_kobo >= 0 THEN
+  IF p_amount_settled_kobo IS NOT NULL AND p_amount_settled_kobo >= 0 AND p_amount_settled_kobo <= p_amount_paid_kobo THEN
     v_net_kobo := p_amount_settled_kobo;
   ELSE
     v_net_kobo := GREATEST(0, p_amount_paid_kobo - v_fee_kobo);
@@ -186,7 +186,11 @@ BEGIN
     flw_ref = COALESCE(NULLIF(p_flw_ref, ''), flw_ref),
     amount_paid = (p_amount_paid_kobo::NUMERIC / 100.0),
     app_fee_kobo = v_fee_kobo,
-    amount_settled_kobo = p_amount_settled_kobo,
+    amount_settled_kobo = CASE
+      WHEN p_amount_settled_kobo IS NOT NULL AND p_amount_settled_kobo >= 0
+        THEN LEAST(p_amount_settled_kobo, p_amount_paid_kobo)
+      ELSE NULL
+    END,
     net_amount_kobo = v_net_kobo,
     flw_payment_type = COALESCE(p_flw_payment_type, flw_payment_type),
     payment_fingerprint_hash = COALESCE(p_payment_fingerprint_hash, payment_fingerprint_hash),
@@ -474,8 +478,13 @@ SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_comm public.commissions%ROWTYPE;
+  v_payout public.payouts%ROWTYPE;
+  v_settings public.referral_settings%ROWTYPE;
   v_comm_found BOOLEAN := false;
   v_reversed BOOLEAN := false;
+  v_remaining_kobo BIGINT := 0;
+  v_new_fee_kobo BIGINT := 0;
+  v_new_net_kobo BIGINT := 0;
 BEGIN
   IF auth.role() <> 'service_role' AND NOT public.is_referral_admin() THEN
     RAISE EXCEPTION 'Forbidden';
@@ -504,11 +513,59 @@ BEGIN
       UPDATE public.commissions
       SET
         status = 'reversed',
+        payout_id = NULL,
         reversed_at = now(),
         reversal_reason = p_reason,
         updated_at = now()
       WHERE id = v_comm.id;
       v_reversed := true;
+
+      IF v_comm.payout_id IS NOT NULL THEN
+        SELECT * INTO v_payout
+        FROM public.payouts
+        WHERE id = v_comm.payout_id
+        FOR UPDATE;
+
+        IF FOUND AND v_payout.status IN ('requested', 'approved') THEN
+          SELECT * INTO v_settings FROM public.referral_settings WHERE id = 1;
+
+          SELECT COALESCE(SUM(commission_amount_kobo), 0)::BIGINT INTO v_remaining_kobo
+          FROM public.commissions
+          WHERE payout_id = v_payout.id
+            AND status = 'available';
+
+          IF v_remaining_kobo <= 0 OR v_remaining_kobo < COALESCE(v_settings.min_payout_kobo, 100000) THEN
+            UPDATE public.commissions
+            SET payout_id = NULL, updated_at = now()
+            WHERE payout_id = v_payout.id AND status = 'available';
+
+            UPDATE public.payouts
+            SET
+              status = 'rejected',
+              admin_notes = trim(both ' ' from COALESCE(admin_notes || ' | ', '') || 'Auto-rejected: linked commission reversed (' || p_reason || ')'),
+              updated_at = now()
+            WHERE id = v_payout.id;
+          ELSE
+            v_new_fee_kobo := CASE
+              WHEN v_payout.is_donation THEN 0
+              ELSE public.calculate_ng_transfer_fee_kobo(v_remaining_kobo)
+            END;
+            v_new_net_kobo := CASE
+              WHEN COALESCE(v_settings.payout_fee_payer, 'ambassador') = 'platform' THEN v_remaining_kobo
+              ELSE GREATEST(0, v_remaining_kobo - v_new_fee_kobo)
+            END;
+
+            UPDATE public.payouts
+            SET
+              amount_kobo = v_remaining_kobo,
+              transfer_fee_kobo = v_new_fee_kobo,
+              net_payout_kobo = v_new_net_kobo,
+              admin_notes = trim(both ' ' from COALESCE(admin_notes || ' | ', '') || 'Recalculated after commission reversal'),
+              updated_at = now()
+            WHERE id = v_payout.id;
+          END IF;
+        END IF;
+      END IF;
     END IF;
 
     -- Always raise a fraud/review flag (critical if commission was already paid out)
@@ -521,6 +578,7 @@ BEGIN
       CASE WHEN v_comm.status = 'paid' THEN 'high' ELSE 'medium' END,
       jsonb_build_object(
         'previous_commission_status', v_comm.status,
+        'previous_payout_id', v_comm.payout_id,
         'auto_reversed', v_reversed,
         'reason', p_reason
       )
@@ -534,7 +592,7 @@ BEGIN
       'commission_reversed',
       'commission',
       v_comm.id::text,
-      jsonb_build_object('status', v_comm.status),
+      jsonb_build_object('status', v_comm.status, 'payout_id', v_comm.payout_id),
       jsonb_build_object('status', CASE WHEN v_reversed THEN 'reversed' ELSE v_comm.status END, 'payment_status', p_new_payment_status),
       p_reason
     );
