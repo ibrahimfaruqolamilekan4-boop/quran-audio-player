@@ -59,11 +59,6 @@ const DEFAULT_BENEFITS = [
   },
 ];
 
-declare global {
-  interface Window {
-    FlutterwaveCheckout?: (config: any) => void;
-  }
-}
 
 export function SubscriptionModal({
   isOpen,

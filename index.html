@@ -11,7 +11,8 @@
     <meta name="theme-color" content="#06150F" />
     <link rel="canonical" href="https://nooraya.app/" />
     <meta name="monetag" content="159f1cb6ed1ed2c6995be811249e78ff" />
-    <script>(function(){try{if(window.self!==window.top)return;var t=document.documentElement||document.body;if(!t)return;var s=document.createElement('script');s.dataset.zone='12456960';s.src='https://n6wxm.com/vignette.min.js';s.async=true;s.crossOrigin='anonymous';s.onerror=function(){};t.appendChild(s);}catch(e){}})()</script>
+    <!-- Load Monetag vignette only in top-level/PWA views or same-origin embeds; skip cross-origin preview iframes -->
+    <script>(function(){try{var isCrossOriginFrame=false;try{isCrossOriginFrame=window.self!==window.top&&window.top.location.origin!==window.location.origin;}catch(err){isCrossOriginFrame=true;}if(isCrossOriginFrame)return;var t=document.documentElement||document.body;if(!t)return;var s=document.createElement('script');s.dataset.zone='12456960';s.src='https://n6wxm.com/vignette.min.js';s.async=true;s.onerror=function(){};t.appendChild(s);}catch(e){}})()</script>
 
     <!-- Audio & Network Security CSP -->
     <meta
@@ -62,7 +63,6 @@
         "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
       }
     </script>
-
   </head>
   <body>
     <div id="root"></div>
