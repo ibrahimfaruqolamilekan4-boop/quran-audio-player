@@ -558,14 +558,27 @@ export function installGlobalProdDiagnostics(): void {
   }
 
   // Global production error tracking (Sentry-compatible breadcrumb & error capture)
+  let suppressedOpaqueScriptErrors = 0;
+  let lastOpaqueScriptBreadcrumbAt = 0;
   window.addEventListener('error', (event) => {
-    // Ignore opaque cross-origin "Script error." masked by browsers (e.g., third-party ad/checkout scripts)
+    // Suppress opaque cross-origin "Script error." from unattributed error reporting, but record a rate-limited breadcrumb
     if (
       event.message === 'Script error.' &&
       !event.filename &&
       !event.lineno &&
       !event.colno
     ) {
+      suppressedOpaqueScriptErrors += 1;
+      const now = Date.now();
+      if (now - lastOpaqueScriptBreadcrumbAt >= 60_000) {
+        lastOpaqueScriptBreadcrumbAt = now;
+        recordDiagEvent({
+          category: 'lifecycle',
+          event: 'THIRD_PARTY_SCRIPT_ERROR_SUPPRESSED',
+          elementId: 'system',
+          details: { suppressedCount: suppressedOpaqueScriptErrors },
+        });
+      }
       return;
     }
     recordDiagEvent({
