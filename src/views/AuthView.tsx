@@ -11,8 +11,19 @@ import {
   Sparkles, 
   ShieldCheck, 
   Heart,
-  Compass
+  Compass,
+  Gift,
+  ChevronDown,
+  ChevronUp,
+  CheckCircle2,
 } from 'lucide-react';
+import {
+  captureReferralCodeFromUrl,
+  clearPendingReferralCode,
+  validateReferralCode,
+  attributeReferralCode,
+  fetchPublicReferralConfig,
+} from '../lib/referrals';
 
 export function AuthView() {
   const [isLogin, setIsLogin] = useState(true);
@@ -23,14 +34,56 @@ export function AuthView() {
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
+  // Optional Referral Code state (collapsed unless ?ref= is present)
+  const [referralsActive, setReferralsActive] = useState(false);
+  const [showRefField, setShowRefField] = useState(false);
+  const [refCode, setRefCode] = useState('');
+  const [refSource, setRefSource] = useState<'link' | 'typed' | 'google_oauth'>('typed');
+  const [refFeedback, setRefFeedback] = useState<{ valid: boolean; message: string } | null>(null);
+  const [validatingRef, setValidatingRef] = useState(false);
+
   const { user, login, signup } = useAuth();
   const navigate = useNavigate();
+
+  useEffect(() => {
+    const captured = captureReferralCodeFromUrl();
+    if (captured) {
+      setRefCode(captured);
+      setRefSource('link');
+      setShowRefField(true);
+      setIsLogin(false);
+    }
+    fetchPublicReferralConfig()
+      .then((res) => {
+        if (res?.config?.referrals_enabled || res?.is_admin_preview) {
+          setReferralsActive(true);
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (user) {
       navigate('/dashboard');
     }
   }, [user, navigate]);
+
+  const handleValidateRef = async (codeToCheck: string) => {
+    const clean = codeToCheck.trim().toUpperCase();
+    if (!clean) {
+      setRefFeedback(null);
+      return;
+    }
+    setValidatingRef(true);
+    try {
+      const res = await validateReferralCode(clean);
+      setRefFeedback({ valid: res.valid, message: res.message });
+    } catch {
+      setRefFeedback(null);
+    } finally {
+      setValidatingRef(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -41,6 +94,15 @@ export function AuthView() {
         await login(email, password);
       } else {
         await signup(email, password, name || email.split('@')[0]);
+        const cleanRef = refCode.trim().toUpperCase();
+        if (cleanRef && referralsActive) {
+          try {
+            await attributeReferralCode(cleanRef, refSource);
+            clearPendingReferralCode();
+          } catch (refErr) {
+            console.warn('Referral attribution notice:', refErr);
+          }
+        }
       }
     } catch (err: any) {
       console.error('Auth Error:', err);
@@ -226,6 +288,55 @@ export function AuthView() {
                   <p className="text-[11px] text-slate-500 mt-1.5">Must be at least 8 characters.</p>
                 )}
               </div>
+
+              {!isLogin && referralsActive && (
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowRefField((prev) => !prev)}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-teal-400 hover:text-teal-300 cursor-pointer"
+                  >
+                    <Gift size={13} />
+                    <span>Have a referral code? (Optional)</span>
+                    {showRefField ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                  </button>
+                  {showRefField && (
+                    <div className="mt-2 space-y-1.5">
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          value={refCode}
+                          onChange={(e) => {
+                            setRefCode(e.target.value.toUpperCase());
+                            setRefSource('typed');
+                            setRefFeedback(null);
+                          }}
+                          className="flex-1 bg-[#030610] border border-white/[0.1] rounded-2xl px-4 py-2.5 text-xs text-white font-mono uppercase placeholder-slate-600 focus:outline-none focus:border-teal-400"
+                          placeholder="e.g. K7MP4Q2X or MSSN-LOKOJA"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleValidateRef(refCode)}
+                          disabled={validatingRef || !refCode.trim()}
+                          className="px-4 py-2 rounded-2xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-semibold text-teal-300 cursor-pointer"
+                        >
+                          {validatingRef ? 'Checking...' : 'Check'}
+                        </button>
+                      </div>
+                      {refFeedback && (
+                        <p
+                          className={`text-[11px] flex items-center gap-1.5 ${
+                            refFeedback.valid ? 'text-emerald-300' : 'text-amber-300'
+                          }`}
+                        >
+                          {refFeedback.valid ? <CheckCircle2 size={12} /> : <AlertCircle size={12} />}
+                          <span>{refFeedback.message}</span>
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <button
                 type="submit"

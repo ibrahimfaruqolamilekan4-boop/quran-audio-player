@@ -39,6 +39,8 @@ import publicBackgrounds from './backend/backgrounds';
 import adminSupabaseBackgrounds from './backend/admin/supabase-backgrounds';
 import publicAdhanVoices from './backend/adhan-voices';
 import adminAdhanVoices from './backend/admin/adhan-voices';
+import referralsHandler from './backend/referrals';
+import adminReferralsHandler from './backend/admin/referrals';
 import pushHandler from './backend/push';
 import diagHandler from './backend/diag';
 
@@ -109,6 +111,8 @@ const routes: Array<[RegExp, Handler]> = [
   [/^\/api\/admin\/supabase-backgrounds$/, adminSupabaseBackgrounds],
   [/^\/api\/adhan-voices$/, publicAdhanVoices],
   [/^\/api\/admin\/adhan-voices$/, adminAdhanVoices],
+  [/^\/api\/referrals(\/.*)?$/, referralsHandler],
+  [/^\/api\/admin\/referrals(\/.*)?$/, adminReferralsHandler],
   [/^\/api\/push(\/.*)?$/, pushHandler],
   [/^\/api\/diag$/, diagHandler],
   [/^\/api\/payments\/verify-flutterwave$/, verifyFlutterwave],

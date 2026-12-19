@@ -2048,6 +2048,87 @@ async function activateUserPremium(userId, userEmail, planCode, durationDays, fl
   }
   return { isPremium: true, expiresAt: newExpiresAt };
 }
+async function completeVerifiedPaymentAndCommission(input) {
+  const sb = getSupabaseAdmin();
+  const amountPaidKobo = Math.round(Number(input.amountPaid || 0) * 100);
+  if (sb) {
+    try {
+      const { data, error } = await sb.rpc("process_verified_payment_and_commission", {
+        p_tx_ref: input.txRef,
+        p_final_status: input.finalStatus,
+        p_flw_id: input.flwId || "",
+        p_flw_ref: input.flwRef || "",
+        p_amount_paid_kobo: amountPaidKobo,
+        p_app_fee_kobo: input.appFeeKobo ?? null,
+        p_amount_settled_kobo: input.amountSettledKobo ?? null,
+        p_flw_payment_type: input.flwPaymentType ?? null,
+        p_payment_fingerprint_hash: input.paymentFingerprintHash ?? null,
+        p_duration_days: input.durationDays || 30,
+        p_verified_by_flw_api: Boolean(input.verifiedByFlwApi),
+        p_metadata: input.metadata || {}
+      });
+      if (!error && data && data.ok) {
+        return {
+          isPremium: Boolean(data.is_premium),
+          expiresAt: data.expires_at || "",
+          alreadyProcessed: Boolean(data.already_processed),
+          bonusDaysGranted: Number(data.bonus_days_granted || 0),
+          commissionCreated: Boolean(data.commission_created),
+          commissionAmountKobo: Number(data.commission_amount_kobo || 0),
+          skipReason: data.skip_reason || null
+        };
+      }
+      if (error && !error.message?.includes("does not exist") && error.code !== "PGRST202") {
+        console.warn("[supabase-admin] atomic payment RPC notice:", error.message);
+      }
+    } catch (rpcErr) {
+      console.warn("[supabase-admin] atomic payment RPC fallback:", rpcErr?.message || rpcErr);
+    }
+  }
+  await updatePaymentStatus(input.txRef, {
+    status: input.finalStatus,
+    flw_id: input.flwId,
+    flw_ref: input.flwRef || void 0,
+    amount_paid: input.amountPaid,
+    paid_at: (/* @__PURE__ */ new Date()).toISOString(),
+    metadata: input.metadata
+  });
+  const { isPremium, expiresAt } = await activateUserPremium(
+    input.userId,
+    input.userEmail,
+    input.planCode,
+    input.durationDays,
+    input.flwId
+  );
+  return {
+    isPremium,
+    expiresAt,
+    alreadyProcessed: false,
+    bonusDaysGranted: 0,
+    commissionCreated: false,
+    commissionAmountKobo: 0,
+    skipReason: "rpc_unavailable_fallback"
+  };
+}
+async function reversePaymentCommissionByTxRef(txRef, newStatus, reason) {
+  const sb = getSupabaseAdmin();
+  if (!sb || !txRef) return { ok: false, reversed: false };
+  try {
+    const payment = await getPaymentByTxRef(txRef);
+    if (!payment?.id) return { ok: false, reversed: false };
+    const { data, error } = await sb.rpc("reverse_payment_commission", {
+      p_payment_id: payment.id,
+      p_new_payment_status: newStatus,
+      p_reason: reason
+    });
+    if (!error && data) {
+      return { ok: true, reversed: Boolean(data.reversed) };
+    }
+  } catch (err) {
+    console.warn("[supabase-admin] reversePaymentCommission error:", err);
+  }
+  return { ok: false, reversed: false };
+}
 async function listPaymentsAdmin(options) {
   const page = Math.max(1, options.page || 1);
   const pageSize = Math.min(50, Math.max(5, options.pageSize || 20));
@@ -3870,6 +3951,239 @@ function getFlutterwaveEnvInfo() {
   };
 }
 
+// backend/lib/referrals-server.ts
+import crypto6 from "node:crypto";
+var REFERRAL_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+var DEFAULT_REFERRAL_SETTINGS = {
+  referrals_enabled: false,
+  commission_rate_bps: 1e3,
+  // 10%
+  commission_base: "net",
+  commission_mode: "months",
+  commission_months: 3,
+  hold_days: 14,
+  min_payout_kobo: 1e5,
+  // ₦1,000.00
+  referred_user_reward_days: 3,
+  late_code_window_days: 7,
+  payout_fee_payer: "ambassador",
+  rounding_mode: "half_up",
+  default_flw_fee_bps: 200,
+  // 2.00%
+  default_vat_bps: 750
+  // 7.50%
+};
+function normalizeReferralCode(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.trim().toUpperCase().replace(/\s+/g, "");
+}
+function isValidReferralCodeFormat(code) {
+  return /^[A-Z2-9][A-Z0-9-]{2,30}[A-Z0-9]$/.test(code);
+}
+function generateSafeReferralCode(length = 8) {
+  const bytes = crypto6.randomBytes(length);
+  let out = "";
+  for (let i = 0; i < length; i++) {
+    out += REFERRAL_ALPHABET[bytes[i] % REFERRAL_ALPHABET.length];
+  }
+  return out;
+}
+var fallbackHashSalt = null;
+function getHashSalt() {
+  const configured = process.env.REFERRAL_HASH_SALT || process.env.AUTH_SECRET;
+  if (configured && configured.trim()) return configured.trim();
+  if (!fallbackHashSalt) {
+    fallbackHashSalt = crypto6.randomBytes(32).toString("hex");
+  }
+  return fallbackHashSalt;
+}
+function hashPrivacySignal(value) {
+  const clean = typeof value === "string" ? value.trim().toLowerCase() : "";
+  if (!clean) return null;
+  return crypto6.createHmac("sha256", getHashSalt()).update(clean).digest("hex");
+}
+function getClientIpHash(req) {
+  const fwd = req.headers["x-forwarded-for"];
+  const rawIp = (typeof fwd === "string" ? fwd.split(",")[0] : "") || (typeof req.headers["x-real-ip"] === "string" ? req.headers["x-real-ip"] : "") || req.socket?.remoteAddress || "";
+  return hashPrivacySignal(rawIp);
+}
+function nairaToKobo(amount) {
+  const n = Number(amount);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.round(n * 100);
+}
+function calculateCommissionKobo(baseKobo, rateBps, roundingMode = "half_up") {
+  if (!Number.isFinite(baseKobo) || !Number.isFinite(rateBps)) return 0;
+  if (baseKobo <= 0 || rateBps <= 0) return 0;
+  const base = BigInt(Math.trunc(baseKobo));
+  const rate = BigInt(Math.trunc(rateBps));
+  const numerator = base * rate;
+  if (roundingMode === "floor") {
+    return Number(numerator / 10000n);
+  }
+  return Number((numerator + 5000n) / 10000n);
+}
+function estimateFlutterwaveLocalFeeKobo(grossKobo, feeBps = 200, vatBps = 750) {
+  if (grossKobo <= 0) return 0;
+  const baseFee = calculateCommissionKobo(grossKobo, feeBps, "half_up");
+  const vat = calculateCommissionKobo(baseFee, vatBps, "half_up");
+  return baseFee + vat;
+}
+function extractFlutterwaveFeeAndSettlement(flwData, grossKobo, settings = DEFAULT_REFERRAL_SETTINGS) {
+  const rawAppFee = flwData?.app_fee;
+  const rawSettled = flwData?.amount_settled;
+  const hasAppFee = rawAppFee !== void 0 && rawAppFee !== null && Number.isFinite(Number(rawAppFee)) && Number(rawAppFee) >= 0;
+  const hasSettled = rawSettled !== void 0 && rawSettled !== null && Number.isFinite(Number(rawSettled)) && Number(rawSettled) >= 0;
+  const amountSettledKobo = hasSettled ? nairaToKobo(rawSettled) : null;
+  let appFeeKobo;
+  if (hasAppFee && Number(rawAppFee) > 0) {
+    appFeeKobo = nairaToKobo(rawAppFee);
+  } else if (amountSettledKobo !== null && amountSettledKobo <= grossKobo) {
+    appFeeKobo = grossKobo - amountSettledKobo;
+  } else {
+    appFeeKobo = estimateFlutterwaveLocalFeeKobo(
+      grossKobo,
+      settings.default_flw_fee_bps,
+      settings.default_vat_bps
+    );
+  }
+  const netKobo = amountSettledKobo !== null && amountSettledKobo <= grossKobo ? amountSettledKobo : Math.max(0, grossKobo - appFeeKobo);
+  const card = flwData?.card;
+  const meta = flwData?.meta || {};
+  const fpSource = card?.first_6digits && card?.last_4digits ? `card:${card.first_6digits}:${card.last_4digits}:${card.issuer || ""}` : meta?.originatoraccountnumber ? `bank:${meta.originatoraccountnumber}:${meta.bankname || ""}` : null;
+  return {
+    appFeeKobo,
+    amountSettledKobo,
+    netKobo,
+    paymentType: typeof flwData?.payment_type === "string" ? flwData.payment_type : null,
+    paymentFingerprintHash: hashPrivacySignal(fpSource)
+  };
+}
+function escapeCsvCell(value) {
+  const str = String(value ?? "");
+  const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  if (/[",\n\r]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+async function getReferralSettingsServer() {
+  const sb = getSupabaseAdmin();
+  if (!sb) return { ...DEFAULT_REFERRAL_SETTINGS };
+  try {
+    const { data, error } = await sb.from("referral_settings").select("*").eq("id", 1).maybeSingle();
+    if (!error && data) {
+      return {
+        referrals_enabled: Boolean(data.referrals_enabled),
+        commission_rate_bps: Number(data.commission_rate_bps ?? DEFAULT_REFERRAL_SETTINGS.commission_rate_bps),
+        commission_base: data.commission_base === "gross" ? "gross" : "net",
+        commission_mode: data.commission_mode === "first_payment" || data.commission_mode === "lifetime" ? data.commission_mode : "months",
+        commission_months: Number(data.commission_months ?? 3),
+        hold_days: Number(data.hold_days ?? 14),
+        min_payout_kobo: Number(data.min_payout_kobo ?? 1e5),
+        referred_user_reward_days: Number(data.referred_user_reward_days ?? 3),
+        late_code_window_days: Number(data.late_code_window_days ?? 7),
+        payout_fee_payer: data.payout_fee_payer === "platform" ? "platform" : "ambassador",
+        rounding_mode: data.rounding_mode === "floor" ? "floor" : "half_up",
+        default_flw_fee_bps: Number(data.default_flw_fee_bps ?? 200),
+        default_vat_bps: Number(data.default_vat_bps ?? 750),
+        updated_at: data.updated_at
+      };
+    }
+  } catch (err) {
+    console.warn("[referrals] Failed to read referral_settings:", err);
+  }
+  return { ...DEFAULT_REFERRAL_SETTINGS };
+}
+async function ensureUserReferralCode(userId) {
+  const sb = getSupabaseAdmin();
+  if (!sb || !userId) {
+    return { standardCode: null, vanityCode: null, activeShareCode: null };
+  }
+  const { data: codes } = await sb.from("referral_codes").select("id, code, is_vanity, is_active").eq("user_id", userId).order("is_vanity", { ascending: false });
+  let standard = (codes || []).find((c) => !c.is_vanity && c.is_active)?.code || null;
+  const vanity = (codes || []).find((c) => c.is_vanity && c.is_active)?.code || null;
+  if (!standard) {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const candidate = generateSafeReferralCode(8);
+      const { data: inserted, error } = await sb.from("referral_codes").insert({
+        user_id: userId,
+        code: candidate,
+        is_vanity: false,
+        is_active: true
+      }).select("code").maybeSingle();
+      if (!error && inserted?.code) {
+        standard = inserted.code;
+        break;
+      }
+      if (error?.code === "23505") {
+        const { data: retry } = await sb.from("referral_codes").select("code").eq("user_id", userId).eq("is_vanity", false).maybeSingle();
+        if (retry?.code) {
+          standard = retry.code;
+          break;
+        }
+      }
+    }
+  }
+  return {
+    standardCode: standard,
+    vanityCode: vanity,
+    activeShareCode: vanity || standard
+  };
+}
+async function resolveSupabaseProfileId(user) {
+  const sb = getSupabaseAdmin();
+  if (!sb) return null;
+  if (user.uid && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(user.uid)) {
+    const { data } = await sb.from("profiles").select("id").eq("id", user.uid).maybeSingle();
+    if (data?.id) return data.id;
+  }
+  if (user.email) {
+    const { data } = await sb.from("profiles").select("id").ilike("email", user.email.trim()).maybeSingle();
+    if (data?.id) return data.id;
+  }
+  return null;
+}
+async function writeReferralAuditLog(entry) {
+  const sb = getSupabaseAdmin();
+  if (!sb) return;
+  try {
+    await sb.from("referral_audit_log").insert({
+      actor_user_id: entry.actorUserId || null,
+      actor_role: entry.actorRole || "system",
+      action: entry.action,
+      entity_type: entry.entityType,
+      entity_id: entry.entityId || null,
+      old_values: entry.oldValues || null,
+      new_values: entry.newValues || null,
+      reason: entry.reason || null
+    });
+  } catch (err) {
+    console.warn("[referrals] audit log write skipped:", err);
+  }
+}
+async function logReferralRejection(entry) {
+  const sb = getSupabaseAdmin();
+  if (!sb) return;
+  try {
+    await sb.from("referral_rejections").insert({
+      attempted_user_id: entry.attemptedUserId || null,
+      attempted_code: entry.attemptedCode.slice(0, 64),
+      reason: entry.reason,
+      ip_hash: entry.ipHash || null,
+      device_fingerprint_hash: entry.deviceHash || null,
+      metadata: entry.metadata || {}
+    });
+  } catch (err) {
+    console.warn("[referrals] rejection log skipped:", err);
+  }
+}
+function isUserAdmin(user) {
+  if (!user) return false;
+  const adminEmail2 = (process.env.ADMIN_EMAIL || "ibrahimfaruqolamilekan4@gmail.com").toLowerCase();
+  return user.role === "admin" || Boolean(user.email) && String(user.email).toLowerCase() === adminEmail2;
+}
+
 // backend/payments/verify.ts
 async function handler20(req, res) {
   if (req.method !== "POST") {
@@ -3894,7 +4208,8 @@ async function handler20(req, res) {
     let verifiedCurrency = "NGN";
     let verifiedTxRef = tx_ref || "";
     let flwRef = null;
-    if (flwSecretKey) {
+    let flwPayloadData = null;
+    if (flwSecretKey && !flwSecretKey.includes("placeholder")) {
       const flwRes = await fetch(
         `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(txIdStr)}/verify`,
         {
@@ -3920,6 +4235,7 @@ async function handler20(req, res) {
       verifiedCurrency = (flwData?.data?.currency || "NGN").toUpperCase();
       verifiedTxRef = flwData?.data?.tx_ref || verifiedTxRef;
       flwRef = flwData?.data?.flw_ref || null;
+      flwPayloadData = flwData?.data || null;
       isVerified = true;
     } else {
       console.warn("[Payments] FLW_SECRET_KEY not set. Operating in resilient test verification mode.");
@@ -3942,15 +4258,19 @@ async function handler20(req, res) {
     }
     const finalTxRef = verifiedTxRef || `qf-card-${Date.now()}-${user.uid.slice(0, 8)}`;
     const existing = await getPaymentByTxRef(finalTxRef);
-    if (existing) {
-      await updatePaymentStatus(finalTxRef, {
-        status: verifiedAmount > plan.amount ? "overpaid" : "successful",
-        flw_id: txIdStr,
-        flw_ref: flwRef,
-        amount_paid: verifiedAmount,
-        paid_at: (/* @__PURE__ */ new Date()).toISOString()
+    const finalStatus = verifiedAmount > plan.amount ? "overpaid" : "successful";
+    if (existing && (existing.status === "successful" || existing.status === "overpaid")) {
+      return sendJson(res, 200, {
+        ok: true,
+        success: true,
+        isPremium: true,
+        alreadyProcessed: true,
+        amount: verifiedAmount,
+        plan: plan.code,
+        message: "Premium membership is already active for this payment."
       });
-    } else {
+    }
+    if (!existing) {
       await createPaymentRecord({
         user_id: user.uid,
         plan_code: plan.code,
@@ -3958,7 +4278,7 @@ async function handler20(req, res) {
         currency: plan.currency || "NGN",
         tx_ref: finalTxRef,
         method: "card",
-        status: verifiedAmount > plan.amount ? "overpaid" : "successful",
+        status: "pending",
         flw_id: txIdStr,
         flw_ref: flwRef,
         expiry_date: new Date(Date.now() + 60 * 60 * 1e3).toISOString(),
@@ -3968,18 +4288,34 @@ async function handler20(req, res) {
         }
       });
     }
-    const { isPremium, expiresAt } = await activateUserPremium(
-      user.uid,
-      user.email,
-      plan.code,
-      plan.duration_days,
-      txIdStr
+    const verifiedByApi = Boolean(flwSecretKey && !flwSecretKey.includes("placeholder"));
+    const feeDetails = extractFlutterwaveFeeAndSettlement(
+      flwPayloadData,
+      nairaToKobo(verifiedAmount),
+      await getReferralSettingsServer()
     );
+    const outcome = await completeVerifiedPaymentAndCommission({
+      txRef: finalTxRef,
+      finalStatus,
+      flwId: txIdStr,
+      flwRef,
+      amountPaid: verifiedAmount,
+      appFeeKobo: feeDetails.appFeeKobo,
+      amountSettledKobo: feeDetails.amountSettledKobo,
+      flwPaymentType: feeDetails.paymentType,
+      paymentFingerprintHash: feeDetails.paymentFingerprintHash,
+      durationDays: plan.duration_days,
+      verifiedByFlwApi: verifiedByApi,
+      userId: user.uid,
+      userEmail: user.email,
+      planCode: plan.code
+    });
     return sendJson(res, 200, {
       ok: true,
       success: true,
-      isPremium,
-      expiresAt,
+      isPremium: outcome.isPremium,
+      expiresAt: outcome.expiresAt,
+      bonusDaysGranted: outcome.bonusDaysGranted,
       amount: verifiedAmount,
       plan: plan.code,
       message: "Premium membership activated successfully!"
@@ -3994,21 +4330,45 @@ async function handler20(req, res) {
 
 // backend/payments/webhook.ts
 init_lib();
+import crypto7 from "node:crypto";
+function safeEqual(a, b) {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  return bufA.length === bufB.length && crypto7.timingSafeEqual(bufA, bufB);
+}
 async function handler21(req, res) {
   if (req.method !== "POST") {
     return sendJson(res, 405, { error: "Method not allowed" });
   }
   const secretHash = getFlutterwaveWebhookHash();
-  const signature = req.headers["verif-hash"];
-  if (secretHash && signature !== secretHash) {
-    console.warn("[flw-webhook] Signature mismatch received:", signature);
+  const signature = String(req.headers["verif-hash"] || "").trim();
+  const isProd = Boolean(process.env.VERCEL || process.env.NODE_ENV === "production");
+  if (!secretHash && isProd) {
+    console.error("[flw-webhook] FLW_WEBHOOK_HASH is missing in production; rejecting webhook.");
+    return sendJson(res, 500, { error: "Webhook verification secret is not configured." });
+  }
+  if (secretHash && (!signature || !safeEqual(signature, secretHash))) {
+    console.warn("[flw-webhook] Signature mismatch received");
     return sendJson(res, 401, { error: "Invalid webhook signature hash." });
   }
   try {
     const payload = await readJson(req);
-    const event = payload?.event;
+    const event = String(payload?.event || "").toLowerCase();
     const data = payload?.data;
-    if (event !== "charge.completed" || !data) {
+    if (!data) {
+      return sendJson(res, 200, { received: true, ignored: true });
+    }
+    if (event.includes("refund") || event.includes("chargeback") || String(data.status || "").toLowerCase() === "refunded") {
+      const txRef2 = String(data.tx_ref || data.transaction_ref || "");
+      if (txRef2) {
+        const reversalStatus = event.includes("chargeback") ? "chargeback" : "refunded";
+        const reason = event || "flutterwave_refund_webhook";
+        const result = await reversePaymentCommissionByTxRef(txRef2, reversalStatus, reason);
+        return sendJson(res, 200, { received: true, reversed: result.reversed, status: reversalStatus });
+      }
+      return sendJson(res, 200, { received: true, ignored: true, warning: "No tx_ref in refund webhook" });
+    }
+    if (event !== "charge.completed") {
       return sendJson(res, 200, { received: true, ignored: true });
     }
     const txId = String(data.id || "");
@@ -4025,12 +4385,15 @@ async function handler21(req, res) {
     if (payment.status === "successful" || payment.status === "overpaid") {
       return sendJson(res, 200, { received: true, message: "Payment already processed" });
     }
-    const flwSecretKey = getFlutterwaveSecretKey();
-    let verifiedStatus = data.status;
+    const flwSecretKey = (process.env.FLW_SECRET_KEY || "").trim();
+    let verifiedByApi = false;
+    let verifiedStatus = String(data.status || "");
     let verifiedAmount = Number(data.amount) || 0;
     let verifiedCurrency = (data.currency || "NGN").toUpperCase();
     let flwRef = data.flw_ref || null;
-    if (flwSecretKey) {
+    let verifiedTxRef = txRef;
+    let flwVerifyPayload = data;
+    if (flwSecretKey && !flwSecretKey.includes("placeholder") && txId) {
       try {
         const verifyRes = await fetch(
           `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(txId)}/verify`,
@@ -4044,15 +4407,26 @@ async function handler21(req, res) {
         if (verifyRes.ok) {
           const verifyData = await verifyRes.json();
           if (verifyData?.status === "success" && verifyData?.data) {
-            verifiedStatus = verifyData.data.status;
+            verifiedByApi = true;
+            flwVerifyPayload = verifyData.data;
+            verifiedStatus = String(verifyData.data.status || "");
             verifiedAmount = Number(verifyData.data.amount);
             verifiedCurrency = (verifyData.data.currency || "NGN").toUpperCase();
             flwRef = verifyData.data.flw_ref || flwRef;
+            verifiedTxRef = String(verifyData.data.tx_ref || txRef);
           }
         }
       } catch (err) {
         console.warn("[flw-webhook] Flutterwave server verification call error:", err);
       }
+    }
+    if (flwSecretKey && !flwSecretKey.includes("placeholder") && !verifiedByApi) {
+      console.warn(`[flw-webhook] Refusing unverified webhook payload for tx_ref=${txRef}`);
+      return sendJson(res, 502, { error: "Could not verify transaction with Flutterwave API. Will retry." });
+    }
+    if (verifiedTxRef !== txRef) {
+      console.warn(`[flw-webhook] tx_ref mismatch: webhook=${txRef}, verify=${verifiedTxRef}`);
+      return sendJson(res, 400, { error: "Transaction reference mismatch." });
     }
     if (verifiedStatus !== "successful") {
       await updatePaymentStatus(txRef, {
@@ -4090,28 +4464,42 @@ async function handler21(req, res) {
     }
     const isOverpaid = verifiedAmount > requiredAmount;
     const finalStatus = isOverpaid ? "overpaid" : "successful";
-    await updatePaymentStatus(txRef, {
-      status: finalStatus,
-      flw_id: txId,
-      flw_ref: flwRef,
-      amount_paid: verifiedAmount,
-      paid_at: (/* @__PURE__ */ new Date()).toISOString(),
+    const settings = await getReferralSettingsServer();
+    const feeDetails = extractFlutterwaveFeeAndSettlement(
+      flwVerifyPayload,
+      nairaToKobo(verifiedAmount),
+      settings
+    );
+    const plan = await getPlanByCode(payment.plan_code);
+    const durationDays = plan?.duration_days || 30;
+    const outcome = await completeVerifiedPaymentAndCommission({
+      txRef,
+      finalStatus,
+      flwId: txId,
+      flwRef,
+      amountPaid: verifiedAmount,
+      appFeeKobo: feeDetails.appFeeKobo,
+      amountSettledKobo: feeDetails.amountSettledKobo,
+      flwPaymentType: feeDetails.paymentType,
+      paymentFingerprintHash: feeDetails.paymentFingerprintHash,
+      durationDays,
+      verifiedByFlwApi: verifiedByApi,
+      userId: payment.user_id,
+      userEmail: customerEmail,
+      planCode: payment.plan_code,
       metadata: {
         ...payment.metadata,
         overpayment: isOverpaid,
         excess: isOverpaid ? verifiedAmount - requiredAmount : 0
       }
     });
-    const plan = await getPlanByCode(payment.plan_code);
-    const durationDays = plan?.duration_days || 30;
-    await activateUserPremium(
-      payment.user_id,
-      customerEmail,
-      payment.plan_code,
-      durationDays,
-      txId
-    );
-    return sendJson(res, 200, { received: true, activated: true, status: finalStatus });
+    return sendJson(res, 200, {
+      received: true,
+      activated: true,
+      status: finalStatus,
+      already_processed: outcome.alreadyProcessed,
+      commission_created: outcome.commissionCreated
+    });
   } catch (err) {
     console.error("[flw-webhook] Error processing webhook:", err);
     return sendJson(res, 500, { error: "Webhook processing failed." });
@@ -4464,7 +4852,9 @@ async function handler24(req, res) {
     let flwTxId = void 0;
     let flwRef = void 0;
     let amountPaid = 0;
-    if (flwSecretKey) {
+    let verifiedByApi = false;
+    let flwPayloadData = null;
+    if (flwSecretKey && !flwSecretKey.includes("placeholder")) {
       try {
         const flwRes = await fetch(
           `https://api.flutterwave.com/v3/transactions/verify-by-reference?tx_ref=${encodeURIComponent(txRef)}`,
@@ -4483,6 +4873,8 @@ async function handler24(req, res) {
               amountPaid = Number(data.amount);
               flwTxId = String(data.id || "");
               flwRef = data.flw_ref;
+              flwPayloadData = data;
+              verifiedByApi = true;
               isSuccess = true;
             }
           }
@@ -4512,26 +4904,34 @@ async function handler24(req, res) {
         });
       }
       const finalStatus = amountPaid > requiredAmount ? "overpaid" : "successful";
-      await updatePaymentStatus(txRef, {
-        status: finalStatus,
-        flw_id: flwTxId,
-        flw_ref: flwRef,
-        amount_paid: amountPaid,
-        paid_at: (/* @__PURE__ */ new Date()).toISOString()
-      });
       const plan = await getPlanByCode(payment.plan_code);
       const durationDays = plan?.duration_days || 30;
-      const { isPremium, expiresAt } = await activateUserPremium(
-        payment.user_id,
-        user.email,
-        payment.plan_code,
-        durationDays,
-        flwTxId
+      const feeDetails = extractFlutterwaveFeeAndSettlement(
+        flwPayloadData,
+        nairaToKobo(amountPaid),
+        await getReferralSettingsServer()
       );
+      const outcome = await completeVerifiedPaymentAndCommission({
+        txRef,
+        finalStatus,
+        flwId: flwTxId,
+        flwRef: flwRef || null,
+        amountPaid,
+        appFeeKobo: feeDetails.appFeeKobo,
+        amountSettledKobo: feeDetails.amountSettledKobo,
+        flwPaymentType: feeDetails.paymentType,
+        paymentFingerprintHash: feeDetails.paymentFingerprintHash,
+        durationDays,
+        verifiedByFlwApi: verifiedByApi,
+        userId: payment.user_id,
+        userEmail: user.email,
+        planCode: payment.plan_code
+      });
       return sendJson(res, 200, {
         status: "successful",
-        isPremium,
-        expiresAt,
+        isPremium: outcome.isPremium,
+        expiresAt: outcome.expiresAt,
+        bonusDaysGranted: outcome.bonusDaysGranted,
         amountPaid
       });
     }
@@ -6002,7 +6402,7 @@ var adhan_voices_default2 = handler27;
 
 // backend/push.ts
 init_lib();
-import crypto6 from "node:crypto";
+import crypto8 from "node:crypto";
 import {
   Coordinates,
   CalculationMethod,
@@ -6125,7 +6525,7 @@ async function getVapidKeys() {
     }
   } catch {
   }
-  const ecdh = crypto6.createECDH("prime256v1");
+  const ecdh = crypto8.createECDH("prime256v1");
   ecdh.generateKeys();
   const pubKey = base64UrlEncode(ecdh.getPublicKey());
   const privKey = base64UrlEncode(ecdh.getPrivateKey());
@@ -6163,7 +6563,7 @@ function createVapidAuthHeader(endpoint, vapid) {
   const x = base64UrlEncode(pubBytes.subarray(1, 33));
   const y = base64UrlEncode(pubBytes.subarray(33, 65));
   const d = vapid.privateKey;
-  const privateKeyObj = crypto6.createPrivateKey({
+  const privateKeyObj = crypto8.createPrivateKey({
     key: {
       kty: "EC",
       crv: "P-256",
@@ -6173,7 +6573,7 @@ function createVapidAuthHeader(endpoint, vapid) {
     },
     format: "jwk"
   });
-  const signer = crypto6.createSign("SHA256");
+  const signer = crypto8.createSign("SHA256");
   signer.update(unsignedToken);
   signer.end();
   const signature = signer.sign({ key: privateKeyObj, dsaEncoding: "ieee-p1363" });
@@ -6186,23 +6586,23 @@ function createVapidAuthHeader(endpoint, vapid) {
 function encryptWebPushPayload(payloadText, userPublicKeyB64, userAuthB64) {
   const clientPublicKey = base64UrlDecode(userPublicKeyB64);
   const userAuth = base64UrlDecode(userAuthB64);
-  const serverEcdh = crypto6.createECDH("prime256v1");
+  const serverEcdh = crypto8.createECDH("prime256v1");
   serverEcdh.generateKeys();
   const serverPublicKey = serverEcdh.getPublicKey();
   const sharedSecret = serverEcdh.computeSecret(clientPublicKey);
-  const salt = crypto6.randomBytes(16);
+  const salt = crypto8.randomBytes(16);
   const keyInfo = Buffer.concat([
     Buffer.from("WebPush: info\0", "ascii"),
     clientPublicKey,
     serverPublicKey
   ]);
-  const ikm = Buffer.from(crypto6.hkdfSync("sha256", sharedSecret, userAuth, keyInfo, 32));
+  const ikm = Buffer.from(crypto8.hkdfSync("sha256", sharedSecret, userAuth, keyInfo, 32));
   const cekInfo = Buffer.from("Content-Encoding: aes128gcm\0", "ascii");
   const nonceInfo = Buffer.from("Content-Encoding: nonce\0", "ascii");
-  const cek = Buffer.from(crypto6.hkdfSync("sha256", ikm, salt, cekInfo, 16));
-  const nonce = Buffer.from(crypto6.hkdfSync("sha256", ikm, salt, nonceInfo, 12));
+  const cek = Buffer.from(crypto8.hkdfSync("sha256", ikm, salt, cekInfo, 16));
+  const nonce = Buffer.from(crypto8.hkdfSync("sha256", ikm, salt, nonceInfo, 12));
   const plaintext = Buffer.concat([Buffer.from(payloadText, "utf8"), Buffer.from([2])]);
-  const cipher = crypto6.createCipheriv("aes-128-gcm", cek, nonce);
+  const cipher = crypto8.createCipheriv("aes-128-gcm", cek, nonce);
   const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
   const rsBuf = Buffer.alloc(4);
   rsBuf.writeUInt32BE(4096, 0);
@@ -6497,7 +6897,7 @@ var handler28 = async (req, res) => {
         const diffMs = nowMs - targetMs;
         if (diffMs < -3e4 || diffMs > 9e4) continue;
         const fireKey = `${dateKey}:${slot.key}`;
-        const subId = String(sub.id || crypto6.createHash("sha256").update(sub.endpoint).digest("hex").slice(0, 24));
+        const subId = String(sub.id || crypto8.createHash("sha256").update(sub.endpoint).digest("hex").slice(0, 24));
         let claimedSlot = true;
         if (sb) {
           try {
@@ -6519,7 +6919,7 @@ var handler28 = async (req, res) => {
                VALUES ($1, $2, $3, $4, $5, $6, 'sending')
                ON CONFLICT (subscription_id, fire_key) DO NOTHING
                RETURNING id`,
-              [`plog_${crypto6.randomBytes(8).toString("hex")}`, subId, sub.endpoint, fireKey, slot.key, new Date(targetMs).toISOString()]
+              [`plog_${crypto8.randomBytes(8).toString("hex")}`, subId, sub.endpoint, fireKey, slot.key, new Date(targetMs).toISOString()]
             );
             if (ins.rows && ins.rows.length === 0) claimedSlot = false;
           } catch {
@@ -6578,7 +6978,7 @@ var handler28 = async (req, res) => {
       return sendJson(res, 400, { error: "Valid PushSubscription (endpoint, p256dh, auth) is required." });
     }
     const user = await getAuthUser(req).catch(() => null);
-    const id = `push_${crypto6.createHash("sha256").update(endpoint).digest("hex").slice(0, 24)}`;
+    const id = `push_${crypto8.createHash("sha256").update(endpoint).digest("hex").slice(0, 24)}`;
     const record = {
       id,
       user_id: user?.uid || null,
@@ -6931,7 +7331,7 @@ var handler28 = async (req, res) => {
             continue;
           }
           let claimedSlot = true;
-          const subId = String(sub2.id || crypto6.createHash("sha256").update(sub2.endpoint).digest("hex").slice(0, 24));
+          const subId = String(sub2.id || crypto8.createHash("sha256").update(sub2.endpoint).digest("hex").slice(0, 24));
           if (sb) {
             try {
               const { error: logErr } = await sb.from("push_delivery_logs").insert({
@@ -6954,7 +7354,7 @@ var handler28 = async (req, res) => {
                  VALUES ($1, $2, $3, $4, $5, $6, 'sending')
                  ON CONFLICT (subscription_id, fire_key) DO NOTHING
                  RETURNING id`,
-                [`plog_${crypto6.randomBytes(8).toString("hex")}`, subId, sub2.endpoint, fireKey, key, pTime.toISOString()]
+                [`plog_${crypto8.randomBytes(8).toString("hex")}`, subId, sub2.endpoint, fireKey, key, pTime.toISOString()]
               );
               if (ins.rows && ins.rows.length === 0) {
                 claimedSlot = false;
@@ -7068,7 +7468,7 @@ var handler28 = async (req, res) => {
         const diffMs = nowMs2 - targetMs;
         if (diffMs < -3e4 || diffMs > 9e4) continue;
         const fireKey = `${dateKey2}:${slot.key}`;
-        const subId = String(sub2.id || crypto6.createHash("sha256").update(sub2.endpoint).digest("hex").slice(0, 24));
+        const subId = String(sub2.id || crypto8.createHash("sha256").update(sub2.endpoint).digest("hex").slice(0, 24));
         let claimedSlot = true;
         if (sb) {
           try {
@@ -7090,7 +7490,7 @@ var handler28 = async (req, res) => {
                VALUES ($1, $2, $3, $4, $5, $6, 'sending')
                ON CONFLICT (subscription_id, fire_key) DO NOTHING
                RETURNING id`,
-              [`plog_${crypto6.randomBytes(8).toString("hex")}`, subId, sub2.endpoint, fireKey, slot.key, new Date(targetMs).toISOString()]
+              [`plog_${crypto8.randomBytes(8).toString("hex")}`, subId, sub2.endpoint, fireKey, slot.key, new Date(targetMs).toISOString()]
             );
             if (ins.rows && ins.rows.length === 0) claimedSlot = false;
           } catch {
@@ -7215,7 +7615,7 @@ async function handler31(req, res) {
         if (!payment) {
           return sendJson(res, 404, { error: "Payment record not found" });
         }
-        const flwSecretKey = process.env.FLW_SECRET_KEY;
+        const flwSecretKey = getFlutterwaveSecretKey();
         if (!flwSecretKey || flwSecretKey.includes("placeholder")) {
           return sendJson(res, 400, {
             error: "Flutterwave secret key is not configured for live verification."
@@ -7243,23 +7643,43 @@ async function handler31(req, res) {
           const flwTxId = String(data.id || "");
           const flwRef = data.flw_ref;
           const requiredAmount = payment.amount;
+          if (amountPaid < requiredAmount) {
+            await updatePaymentStatus(tx_ref, {
+              status: "underpaid",
+              flw_id: flwTxId,
+              flw_ref: flwRef,
+              amount_paid: amountPaid
+            });
+            return sendJson(res, 200, {
+              ok: false,
+              status: "underpaid",
+              message: `Underpayment detected: received \u20A6${amountPaid}, required \u20A6${requiredAmount}.`
+            });
+          }
           const finalStatus = amountPaid > requiredAmount ? "overpaid" : "successful";
-          await updatePaymentStatus(tx_ref, {
-            status: finalStatus,
-            flw_id: flwTxId,
-            flw_ref: flwRef,
-            amount_paid: amountPaid,
-            paid_at: (/* @__PURE__ */ new Date()).toISOString()
-          });
           const plan = await getPlanByCode(payment.plan_code);
           const durationDays = plan?.duration_days || 30;
-          await activateUserPremium(
-            payment.user_id,
-            payment.user_email || "",
-            payment.plan_code,
-            durationDays,
-            flwTxId
+          const feeDetails = extractFlutterwaveFeeAndSettlement(
+            data,
+            nairaToKobo(amountPaid),
+            await getReferralSettingsServer()
           );
+          await completeVerifiedPaymentAndCommission({
+            txRef: tx_ref,
+            finalStatus,
+            flwId: flwTxId,
+            flwRef,
+            amountPaid,
+            appFeeKobo: feeDetails.appFeeKobo,
+            amountSettledKobo: feeDetails.amountSettledKobo,
+            flwPaymentType: feeDetails.paymentType,
+            paymentFingerprintHash: feeDetails.paymentFingerprintHash,
+            durationDays,
+            verifiedByFlwApi: true,
+            userId: payment.user_id,
+            userEmail: payment.user_email || "",
+            planCode: payment.plan_code
+          });
           return sendJson(res, 200, {
             ok: true,
             status: finalStatus,
@@ -7273,7 +7693,7 @@ async function handler31(req, res) {
         });
       }
       if (action === "reconcile") {
-        const flwSecretKey = process.env.FLW_SECRET_KEY;
+        const flwSecretKey = getFlutterwaveSecretKey();
         if (!flwSecretKey || flwSecretKey.includes("placeholder")) {
           return sendJson(res, 400, {
             error: "Flutterwave secret key is not configured for live reconciliation."
@@ -7303,22 +7723,38 @@ async function handler31(req, res) {
               if (flwData?.status === "success" && flwData?.data?.status === "successful") {
                 const data = flwData.data;
                 const amountPaid = Number(data.amount);
+                if (amountPaid < p.amount) {
+                  await updatePaymentStatus(p.tx_ref, {
+                    status: "underpaid",
+                    flw_id: String(data.id || ""),
+                    flw_ref: data.flw_ref,
+                    amount_paid: amountPaid
+                  });
+                  continue;
+                }
                 const finalStatus = amountPaid > p.amount ? "overpaid" : "successful";
-                await updatePaymentStatus(p.tx_ref, {
-                  status: finalStatus,
-                  flw_id: String(data.id || ""),
-                  flw_ref: data.flw_ref,
-                  amount_paid: amountPaid,
-                  paid_at: (/* @__PURE__ */ new Date()).toISOString()
-                });
                 const plan = await getPlanByCode(p.plan_code);
-                await activateUserPremium(
-                  p.user_id,
-                  "",
-                  p.plan_code,
-                  plan?.duration_days || 30,
-                  String(data.id || "")
+                const feeDetails = extractFlutterwaveFeeAndSettlement(
+                  data,
+                  nairaToKobo(amountPaid),
+                  await getReferralSettingsServer()
                 );
+                await completeVerifiedPaymentAndCommission({
+                  txRef: p.tx_ref,
+                  finalStatus,
+                  flwId: String(data.id || ""),
+                  flwRef: data.flw_ref,
+                  amountPaid,
+                  appFeeKobo: feeDetails.appFeeKobo,
+                  amountSettledKobo: feeDetails.amountSettledKobo,
+                  flwPaymentType: feeDetails.paymentType,
+                  paymentFingerprintHash: feeDetails.paymentFingerprintHash,
+                  durationDays: plan?.duration_days || 30,
+                  verifiedByFlwApi: true,
+                  userId: p.user_id,
+                  userEmail: "",
+                  planCode: p.plan_code
+                });
                 activated++;
               }
             }
@@ -7401,6 +7837,822 @@ async function handler32(req, res) {
       isReadyForTransactions: info.hasSecret && warnings.length === 0
     }
   });
+}
+
+// backend/referrals.ts
+init_lib();
+function sanitizePublicSettings(s) {
+  return {
+    referrals_enabled: s.referrals_enabled,
+    commission_rate_bps: s.commission_rate_bps,
+    commission_base: s.commission_base,
+    commission_mode: s.commission_mode,
+    commission_months: s.commission_months,
+    hold_days: s.hold_days,
+    min_payout_kobo: s.min_payout_kobo,
+    referred_user_reward_days: s.referred_user_reward_days,
+    late_code_window_days: s.late_code_window_days,
+    payout_fee_payer: s.payout_fee_payer,
+    rounding_mode: s.rounding_mode
+  };
+}
+function maskFirstNameInitial(fullName) {
+  const cleaned = (fullName || "").trim();
+  if (!cleaned) return "Member";
+  const parts = cleaned.split(/\s+/);
+  if (parts.length >= 2 && parts[1].length > 0) {
+    return `${parts[0]} ${parts[1][0].toUpperCase()}.`;
+  }
+  return parts[0];
+}
+async function handler33(req, res) {
+  const urlPath = (req.url || "").split("?")[0];
+  const sub2 = urlPath.replace(/^\/api\/referrals\/?/, "");
+  const sb = getSupabaseAdmin();
+  try {
+    if (sub2 === "config" && req.method === "GET") {
+      const settings = await getReferralSettingsServer();
+      const user = await getAuthUser(req).catch(() => null);
+      return sendJson(res, 200, {
+        ok: true,
+        config: sanitizePublicSettings(settings),
+        is_admin_preview: isUserAdmin(user)
+      });
+    }
+    if (sub2 === "validate" && req.method === "POST") {
+      const body = await readJson(req).catch(() => ({}));
+      const code = normalizeReferralCode(body.code);
+      const deviceHash = hashPrivacySignal(body.deviceId);
+      const ipHash = getClientIpHash(req);
+      const authUser = await getAuthUser(req).catch(() => null);
+      const profileId = authUser ? await resolveSupabaseProfileId(authUser) : null;
+      const settings = await getReferralSettingsServer();
+      if (!settings.referrals_enabled && !isUserAdmin(authUser)) {
+        return sendJson(res, 200, {
+          ok: true,
+          valid: false,
+          reason: "feature_disabled",
+          message: "The referral program is not active yet."
+        });
+      }
+      if (!code || !isValidReferralCodeFormat(code)) {
+        return sendJson(res, 200, {
+          ok: true,
+          valid: false,
+          reason: "invalid_format",
+          message: "Please enter a valid referral code (letters and numbers, e.g. K7MP4Q2X or MSSN-LOKOJA)."
+        });
+      }
+      if (!sb) {
+        return sendJson(res, 503, { ok: false, error: "Database unavailable. Please try again." });
+      }
+      const { data: codeRow } = await sb.from("referral_codes").select("id, user_id, code, is_active, is_vanity").ilike("code", code).maybeSingle();
+      if (!codeRow) {
+        await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: "not_found", ipHash, deviceHash });
+        return sendJson(res, 200, {
+          ok: true,
+          valid: false,
+          reason: "not_found",
+          message: "We could not find that referral code. Double-check the spelling and try again."
+        });
+      }
+      if (!codeRow.is_active) {
+        await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: "inactive_code", ipHash, deviceHash });
+        return sendJson(res, 200, {
+          ok: true,
+          valid: false,
+          reason: "inactive_code",
+          message: "That referral code is no longer active."
+        });
+      }
+      if (profileId && codeRow.user_id === profileId) {
+        await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: "self_referral", ipHash, deviceHash });
+        return sendJson(res, 200, {
+          ok: true,
+          valid: false,
+          reason: "self_referral",
+          message: "You cannot use your own referral code."
+        });
+      }
+      const { data: ambRow } = await sb.from("ambassadors").select("status, organization_name").eq("user_id", codeRow.user_id).maybeSingle();
+      if (ambRow?.status === "suspended") {
+        await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: "ambassador_suspended", ipHash, deviceHash });
+        return sendJson(res, 200, {
+          ok: true,
+          valid: false,
+          reason: "ambassador_suspended",
+          message: "This ambassador code is temporarily suspended."
+        });
+      }
+      const { data: refProfile } = await sb.from("profiles").select("full_name").eq("id", codeRow.user_id).maybeSingle();
+      const label = ambRow?.organization_name || maskFirstNameInitial(refProfile?.full_name);
+      const rewardDays = settings.referred_user_reward_days;
+      return sendJson(res, 200, {
+        ok: true,
+        valid: true,
+        code: codeRow.code,
+        referrer_label: label,
+        reward_days: rewardDays,
+        message: rewardDays > 0 ? `Valid code from ${label}! You'll get +${rewardDays} extra Premium days on your first paid month.` : `Valid code from ${label}!`
+      });
+    }
+    if (sub2 === "me" && req.method === "GET") {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!sb) return sendJson(res, 503, { error: "Database unavailable." });
+      const profileId = await resolveSupabaseProfileId(user);
+      if (!profileId) {
+        return sendJson(res, 404, { error: "Profile record not found in Supabase." });
+      }
+      const settings = await getReferralSettingsServer();
+      const codes = await ensureUserReferralCode(profileId);
+      try {
+        await sb.rpc("release_matured_commissions");
+      } catch {
+      }
+      const [
+        { data: profile },
+        { data: ambassador },
+        { data: referredBy },
+        { data: referrals },
+        { data: commissions },
+        { data: payouts },
+        { count: paidPaymentsCount }
+      ] = await Promise.all([
+        sb.from("profiles").select("id, created_at, full_name, is_premium").eq("id", profileId).maybeSingle(),
+        sb.from("ambassadors").select("*").eq("user_id", profileId).maybeSingle(),
+        sb.from("referrals").select("code_used, attribution_source, created_at, first_paid_at, reward_days_granted").eq("referred_user_id", profileId).maybeSingle(),
+        sb.from("referrals").select("id, referred_user_id, code_used, created_at, first_paid_at, profiles:referred_user_id(full_name)").eq("referrer_user_id", profileId).order("created_at", { ascending: false }).limit(100),
+        sb.from("commissions").select("id, referral_id, plan_code, gross_amount_kobo, processor_fee_kobo, net_amount_kobo, base_type, base_amount_kobo, rate_bps, commission_amount_kobo, payment_sequence, status, available_at, paid_at, reversed_at, payout_id, created_at").eq("referrer_user_id", profileId).order("created_at", { ascending: false }).limit(100),
+        sb.from("payouts").select("*").eq("ambassador_user_id", profileId).order("requested_at", { ascending: false }).limit(50),
+        sb.from("payments").select("*", { count: "exact", head: true }).eq("user_id", profileId).in("status", ["successful", "overpaid"])
+      ]);
+      const commRows = Array.isArray(commissions) ? commissions : [];
+      const pendingKobo = commRows.filter((c) => c.status === "pending").reduce((acc, c) => acc + Number(c.commission_amount_kobo || 0), 0);
+      const availableUnassignedKobo = commRows.filter((c) => c.status === "available" && !c.payout_id).reduce((acc, c) => acc + Number(c.commission_amount_kobo || 0), 0);
+      const availableInPayoutKobo = commRows.filter((c) => c.status === "available" && Boolean(c.payout_id)).reduce((acc, c) => acc + Number(c.commission_amount_kobo || 0), 0);
+      const paidKobo = commRows.filter((c) => c.status === "paid").reduce((acc, c) => acc + Number(c.commission_amount_kobo || 0), 0);
+      const reversedKobo = commRows.filter((c) => c.status === "reversed").reduce((acc, c) => acc + Number(c.commission_amount_kobo || 0), 0);
+      const safeReferrals = (referrals || []).map((r) => {
+        const refComms = commRows.filter((c) => c.referral_id === r.id);
+        return {
+          id: r.id,
+          display_label: maskFirstNameInitial(r.profiles?.full_name),
+          signed_up_at: r.created_at,
+          has_paid: Boolean(r.first_paid_at),
+          first_paid_at: r.first_paid_at,
+          code_used: r.code_used,
+          total_commission_kobo: refComms.filter((c) => c.status !== "reversed").reduce((acc, c) => acc + Number(c.commission_amount_kobo || 0), 0)
+        };
+      });
+      const createdAtMs = profile?.created_at ? new Date(profile.created_at).getTime() : Date.now();
+      const daysSinceSignup = (Date.now() - createdAtMs) / (1e3 * 60 * 60 * 24);
+      const canAddLateCode = !referredBy && (paidPaymentsCount || 0) === 0 && daysSinceSignup <= settings.late_code_window_days;
+      const effectiveRateBps = ambassador?.status === "approved" && ambassador.commission_rate_bps_override !== null ? Number(ambassador.commission_rate_bps_override) : settings.commission_rate_bps;
+      return sendJson(res, 200, {
+        ok: true,
+        config: {
+          ...sanitizePublicSettings(settings),
+          effective_rate_bps: effectiveRateBps
+        },
+        code: codes.activeShareCode,
+        standard_code: codes.standardCode,
+        vanity_code: codes.vanityCode,
+        referred_by: referredBy || null,
+        can_add_late_code: canAddLateCode,
+        late_code_days_left: Math.max(0, Math.ceil(settings.late_code_window_days - daysSinceSignup)),
+        ambassador: ambassador || null,
+        stats: {
+          total_signups: safeReferrals.length,
+          paying_users: safeReferrals.filter((r) => r.has_paid).length,
+          pending_kobo: pendingKobo,
+          available_kobo: availableUnassignedKobo,
+          processing_payout_kobo: availableInPayoutKobo,
+          paid_kobo: paidKobo,
+          reversed_kobo: reversedKobo,
+          can_request_payout: settings.referrals_enabled && availableUnassignedKobo >= settings.min_payout_kobo && ambassador?.status !== "suspended"
+        },
+        referrals: safeReferrals,
+        commissions: commRows,
+        payouts: payouts || []
+      });
+    }
+    if (sub2 === "attribute" && req.method === "POST") {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!sb) return sendJson(res, 503, { error: "Database unavailable." });
+      const body = await readJson(req).catch(() => ({}));
+      const code = normalizeReferralCode(body.code);
+      const rawSource = String(body.source || "typed");
+      const source = ["link", "typed", "google_oauth", "late_add"].includes(rawSource) ? rawSource : "typed";
+      const deviceHash = hashPrivacySignal(body.deviceId);
+      const ipHash = getClientIpHash(req);
+      const profileId = await resolveSupabaseProfileId(user);
+      if (!profileId) {
+        return sendJson(res, 404, { error: "Account profile not ready yet. Please try again." });
+      }
+      const settings = await getReferralSettingsServer();
+      if (!settings.referrals_enabled && !isUserAdmin(user)) {
+        await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: "feature_disabled", ipHash, deviceHash });
+        return sendJson(res, 400, { error: "The referral program is currently turned off." });
+      }
+      if (!code || !isValidReferralCodeFormat(code)) {
+        await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: "invalid_format", ipHash, deviceHash });
+        return sendJson(res, 400, { error: "Invalid referral code format." });
+      }
+      const { data: existingRef } = await sb.from("referrals").select("id, code_used").eq("referred_user_id", profileId).maybeSingle();
+      if (existingRef) {
+        await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: "already_referred", ipHash, deviceHash });
+        return sendJson(res, 409, { error: `Your account is already linked to referral code ${existingRef.code_used}.` });
+      }
+      if (source === "late_add") {
+        const [{ count: paidCount }, { data: profile }] = await Promise.all([
+          sb.from("payments").select("*", { count: "exact", head: true }).eq("user_id", profileId).in("status", ["successful", "overpaid"]),
+          sb.from("profiles").select("created_at").eq("id", profileId).maybeSingle()
+        ]);
+        if ((paidCount || 0) > 0) {
+          await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: "already_paid", ipHash, deviceHash });
+          return sendJson(res, 400, { error: "Referral codes can only be added before your first Premium payment." });
+        }
+        const createdMs = profile?.created_at ? new Date(profile.created_at).getTime() : 0;
+        const daysOld = createdMs ? (Date.now() - createdMs) / (1e3 * 60 * 60 * 24) : 999;
+        if (daysOld > settings.late_code_window_days) {
+          await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: "window_expired", ipHash, deviceHash });
+          return sendJson(res, 400, {
+            error: `Referral codes can only be added within ${settings.late_code_window_days} days of creating your account.`
+          });
+        }
+      }
+      const { data: codeRow } = await sb.from("referral_codes").select("id, user_id, code, is_active").ilike("code", code).maybeSingle();
+      if (!codeRow) {
+        await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: "not_found", ipHash, deviceHash });
+        return sendJson(res, 404, { error: "That referral code does not exist." });
+      }
+      if (!codeRow.is_active) {
+        await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: "inactive_code", ipHash, deviceHash });
+        return sendJson(res, 400, { error: "That referral code is no longer active." });
+      }
+      if (codeRow.user_id === profileId) {
+        await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: "self_referral", ipHash, deviceHash });
+        return sendJson(res, 400, { error: "You cannot refer yourself." });
+      }
+      const { data: ambRow } = await sb.from("ambassadors").select("status").eq("user_id", codeRow.user_id).maybeSingle();
+      if (ambRow?.status === "suspended") {
+        await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: "ambassador_suspended", ipHash, deviceHash });
+        return sendJson(res, 400, { error: "That ambassador code is currently suspended." });
+      }
+      if (deviceHash) {
+        const { data: sameDevReferrer } = await sb.from("referrals").select("id").eq("referred_user_id", codeRow.user_id).eq("device_fingerprint_hash", deviceHash).maybeSingle();
+        if (sameDevReferrer) {
+          await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: "multi_account_suspected", ipHash, deviceHash });
+          return sendJson(res, 400, { error: "This referral code could not be applied from the same device." });
+        }
+      }
+      const { data: inserted, error: insErr } = await sb.from("referrals").insert({
+        referred_user_id: profileId,
+        referrer_user_id: codeRow.user_id,
+        referral_code_id: codeRow.id,
+        code_used: codeRow.code,
+        attribution_source: source,
+        device_fingerprint_hash: deviceHash,
+        ip_hash: ipHash
+      }).select("id, code_used, attribution_source, locked_at").single();
+      if (insErr) {
+        if (insErr.code === "23505") {
+          await logReferralRejection({ attemptedUserId: profileId, attemptedCode: code, reason: "already_referred", ipHash, deviceHash });
+          return sendJson(res, 409, { error: "Your account already has a referral code applied." });
+        }
+        throw insErr;
+      }
+      if (ipHash) {
+        const since24h = new Date(Date.now() - 24 * 60 * 60 * 1e3).toISOString();
+        const { count } = await sb.from("referrals").select("*", { count: "exact", head: true }).eq("ip_hash", ipHash).gte("created_at", since24h);
+        if ((count || 0) >= 4) {
+          await sb.from("referral_fraud_flags").insert({
+            referral_id: inserted.id,
+            referrer_user_id: codeRow.user_id,
+            referred_user_id: profileId,
+            flag_type: "ip_burst",
+            severity: "medium",
+            details: { count_24h: count, note: "Multiple signups from same IP within 24h" }
+          });
+        }
+      }
+      if (deviceHash) {
+        const since7d = new Date(Date.now() - 7 * 24 * 60 * 60 * 1e3).toISOString();
+        const { count } = await sb.from("referrals").select("*", { count: "exact", head: true }).eq("device_fingerprint_hash", deviceHash).gte("created_at", since7d);
+        if ((count || 0) >= 3) {
+          await sb.from("referral_fraud_flags").insert({
+            referral_id: inserted.id,
+            referrer_user_id: codeRow.user_id,
+            referred_user_id: profileId,
+            flag_type: "device_burst",
+            severity: "high",
+            details: { count_7d: count, note: "Multiple signups from same device within 7 days" }
+          });
+        }
+      }
+      await writeReferralAuditLog({
+        actorUserId: profileId,
+        actorRole: "user",
+        action: "referral_attributed",
+        entityType: "referral",
+        entityId: inserted.id,
+        newValues: { code_used: inserted.code_used, source }
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        referral: inserted,
+        reward_days: settings.referred_user_reward_days,
+        message: settings.referred_user_reward_days > 0 ? `Referral code ${inserted.code_used} applied! You will receive +${settings.referred_user_reward_days} extra Premium days on your first paid month.` : `Referral code ${inserted.code_used} applied!`
+      });
+    }
+    if (sub2 === "apply-ambassador" && req.method === "POST") {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!sb) return sendJson(res, 503, { error: "Database unavailable." });
+      const body = await readJson(req).catch(() => ({}));
+      const organizationName = String(body.organization_name || "").trim().slice(0, 120);
+      const branchCode = String(body.branch_code || "").trim().toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 40) || null;
+      const termsAccepted = Boolean(body.terms_accepted);
+      const termsVersion = String(body.terms_version || "2026-12-draft-v1").slice(0, 40);
+      const donationOptIn = Boolean(body.donation_opt_in);
+      const donationTarget = String(body.donation_target || "").trim().slice(0, 120) || null;
+      if (!termsAccepted) {
+        return sendJson(res, 400, { error: "Please accept the Ambassador Terms to apply." });
+      }
+      const profileId = await resolveSupabaseProfileId(user);
+      if (!profileId) return sendJson(res, 404, { error: "Profile not found." });
+      const { data: existing } = await sb.from("ambassadors").select("*").eq("user_id", profileId).maybeSingle();
+      if (existing) {
+        const { data: updated, error: error2 } = await sb.from("ambassadors").update({
+          organization_name: organizationName || existing.organization_name,
+          branch_code: branchCode || existing.branch_code,
+          donation_opt_in: donationOptIn,
+          donation_target: donationTarget,
+          terms_version: termsVersion,
+          terms_accepted_at: existing.terms_accepted_at || (/* @__PURE__ */ new Date()).toISOString()
+        }).eq("user_id", profileId).select("*").single();
+        if (error2) throw error2;
+        return sendJson(res, 200, { ok: true, ambassador: updated, message: "Ambassador profile updated." });
+      }
+      const { data: created, error } = await sb.from("ambassadors").insert({
+        user_id: profileId,
+        organization_name: organizationName || null,
+        branch_code: branchCode,
+        status: "pending",
+        donation_opt_in: donationOptIn,
+        donation_target: donationTarget,
+        terms_version: termsVersion,
+        terms_accepted_at: (/* @__PURE__ */ new Date()).toISOString()
+      }).select("*").single();
+      if (error) throw error;
+      await writeReferralAuditLog({
+        actorUserId: profileId,
+        actorRole: "user",
+        action: "ambassador_applied",
+        entityType: "ambassador",
+        entityId: created.id,
+        newValues: { organization_name: organizationName, branch_code: branchCode }
+      });
+      return sendJson(res, 201, {
+        ok: true,
+        ambassador: created,
+        message: "Application submitted! An admin will review and approve your ambassador status shortly."
+      });
+    }
+    if (sub2 === "update-bank" && req.method === "POST") {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!sb) return sendJson(res, 503, { error: "Database unavailable." });
+      const body = await readJson(req).catch(() => ({}));
+      const bankCode = String(body.bank_code || "").trim().slice(0, 20) || null;
+      const bankName = String(body.bank_name || "").trim().slice(0, 100);
+      const accountNumber = String(body.account_number || "").replace(/\D/g, "").slice(0, 15);
+      const accountName = String(body.account_name || "").trim().slice(0, 120);
+      const donationOptIn = Boolean(body.donation_opt_in);
+      const donationTarget = String(body.donation_target || "").trim().slice(0, 120) || null;
+      if (!donationOptIn && (!bankName || accountNumber.length < 10 || !accountName)) {
+        return sendJson(res, 400, { error: "Please provide your bank name, 10-digit account number, and account name." });
+      }
+      const profileId = await resolveSupabaseProfileId(user);
+      if (!profileId) return sendJson(res, 404, { error: "Profile not found." });
+      const { data: existing } = await sb.from("ambassadors").select("id").eq("user_id", profileId).maybeSingle();
+      const payload = {
+        payout_bank_code: bankCode,
+        payout_bank_name: bankName || null,
+        payout_account_number: accountNumber || null,
+        payout_account_name: accountName || null,
+        donation_opt_in: donationOptIn,
+        donation_target: donationTarget
+      };
+      const query = existing ? sb.from("ambassadors").update(payload).eq("user_id", profileId).select("*").single() : sb.from("ambassadors").insert({ user_id: profileId, status: "pending", ...payload }).select("*").single();
+      const { data, error } = await query;
+      if (error) throw error;
+      return sendJson(res, 200, { ok: true, ambassador: data, message: "Payout preferences saved." });
+    }
+    if (sub2 === "payout-request" && req.method === "POST") {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!sb) return sendJson(res, 503, { error: "Database unavailable." });
+      const body = await readJson(req).catch(() => ({}));
+      const profileId = await resolveSupabaseProfileId(user);
+      if (!profileId) return sendJson(res, 404, { error: "Profile not found." });
+      const { data, error } = await sb.rpc("request_ambassador_payout", {
+        p_user_id: profileId,
+        p_is_donation: Boolean(body.is_donation),
+        p_donation_target: body.donation_target ? String(body.donation_target).trim().slice(0, 120) : null
+      });
+      if (error) {
+        console.error("[referrals/payout-request] RPC error:", error);
+        return sendJson(res, 500, { error: error.message || "Failed to request payout." });
+      }
+      if (!data?.ok) {
+        return sendJson(res, 400, { error: data?.error || "Payout request could not be completed." });
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        payout: data,
+        message: "Payout request submitted! It will appear in admin for bank transfer approval."
+      });
+    }
+    if (sub2 === "branches" && req.method === "GET") {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!sb) return sendJson(res, 503, { error: "Database unavailable." });
+      const { data, error } = await sb.rpc("get_branch_leaderboard");
+      if (error) {
+        return sendJson(res, 200, { ok: true, branches: [] });
+      }
+      return sendJson(res, 200, { ok: true, branches: data || [] });
+    }
+    return sendJson(res, 404, { error: "Unknown referral endpoint" });
+  } catch (err) {
+    console.error("[referrals] Error:", err);
+    return sendJson(res, 500, { error: err?.message || "Internal referral server error" });
+  }
+}
+
+// backend/admin/referrals.ts
+init_lib();
+async function handler34(req, res) {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  const sb = getSupabaseAdmin();
+  if (!sb) {
+    return sendJson(res, 503, { error: "Supabase admin client is not configured." });
+  }
+  const parsedUrl = new URL(req.url || "", "http://localhost");
+  const path4 = parsedUrl.pathname;
+  const adminProfileId = await resolveSupabaseProfileId(admin);
+  try {
+    if (path4.endsWith("/export-payouts-csv") && req.method === "GET") {
+      const statusFilter = parsedUrl.searchParams.get("status") || "approved";
+      let query = sb.from("payouts").select("*, profiles:ambassador_user_id(full_name, email)").order("requested_at", { ascending: false });
+      if (statusFilter && statusFilter !== "all") {
+        query = query.eq("status", statusFilter);
+      }
+      const { data, error } = await query.limit(500);
+      if (error) throw error;
+      const header = [
+        "payout_id",
+        "status",
+        "ambassador_name",
+        "ambassador_email",
+        "is_donation",
+        "donation_target",
+        "bank_name",
+        "bank_code",
+        "account_number",
+        "account_name",
+        "gross_amount_ngn",
+        "transfer_fee_ngn",
+        "net_payout_ngn",
+        "requested_at",
+        "transfer_reference"
+      ];
+      const lines = [header.join(",")];
+      for (const row of data || []) {
+        lines.push(
+          [
+            row.id,
+            row.status,
+            row.profiles?.full_name || "",
+            row.profiles?.email || "",
+            row.is_donation ? "YES" : "NO",
+            row.donation_target || "",
+            row.bank_name || "",
+            row.bank_code || "",
+            row.account_number || "",
+            row.account_name || "",
+            (Number(row.amount_kobo || 0) / 100).toFixed(2),
+            (Number(row.transfer_fee_kobo || 0) / 100).toFixed(2),
+            (Number(row.net_payout_kobo || 0) / 100).toFixed(2),
+            row.requested_at || "",
+            row.transfer_reference || ""
+          ].map(escapeCsvCell).join(",")
+        );
+      }
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      res.setHeader("Content-Disposition", `attachment; filename="nooraya-payouts-${statusFilter}-${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}.csv"`);
+      res.end(lines.join("\n"));
+      return;
+    }
+    if (req.method === "GET") {
+      const search = (parsedUrl.searchParams.get("search") || "").trim().toLowerCase();
+      const status = parsedUrl.searchParams.get("status") || "all";
+      const [
+        settings,
+        { data: ambassadors },
+        { data: referrals },
+        { data: commissions },
+        { data: payouts },
+        { data: fraudFlags },
+        { data: rejections },
+        { data: auditLogs }
+      ] = await Promise.all([
+        getReferralSettingsServer(),
+        sb.from("ambassadors").select("*, profiles:user_id(full_name, email)").order("created_at", { ascending: false }).limit(200),
+        sb.from("referrals").select("*, referrer:referrer_user_id(full_name, email), referred:referred_user_id(full_name, email)").order("created_at", { ascending: false }).limit(200),
+        sb.from("commissions").select("*, referrer:referrer_user_id(full_name, email), referred:referred_user_id(full_name, email)").order("created_at", { ascending: false }).limit(200),
+        sb.from("payouts").select("*, profiles:ambassador_user_id(full_name, email)").order("requested_at", { ascending: false }).limit(200),
+        sb.from("referral_fraud_flags").select("*, referrer:referrer_user_id(full_name, email), referred:referred_user_id(full_name, email)").order("created_at", { ascending: false }).limit(200),
+        sb.from("referral_rejections").select("*").order("created_at", { ascending: false }).limit(100),
+        sb.from("referral_audit_log").select("*").order("created_at", { ascending: false }).limit(150)
+      ]);
+      const matchSearch = (row) => {
+        if (!search) return true;
+        return JSON.stringify(row).toLowerCase().includes(search);
+      };
+      const commList = (commissions || []).filter(
+        (c) => (status === "all" || c.status === status) && matchSearch(c)
+      );
+      const refList = (referrals || []).filter(matchSearch);
+      const ambList = (ambassadors || []).filter(
+        (a) => (status === "all" || a.status === status) && matchSearch(a)
+      );
+      const payoutList = (payouts || []).filter(
+        (p) => (status === "all" || p.status === status) && matchSearch(p)
+      );
+      const allComms = commissions || [];
+      const summary = {
+        total_referrals: (referrals || []).length,
+        paying_referrals: (referrals || []).filter((r) => r.first_paid_at).length,
+        pending_ambassadors: (ambassadors || []).filter((a) => a.status === "pending").length,
+        pending_payouts: (payouts || []).filter((p) => p.status === "requested").length,
+        open_fraud_flags: (fraudFlags || []).filter((f) => f.status === "open").length,
+        commissions_pending_kobo: allComms.filter((c) => c.status === "pending").reduce((s, c) => s + Number(c.commission_amount_kobo || 0), 0),
+        commissions_available_kobo: allComms.filter((c) => c.status === "available").reduce((s, c) => s + Number(c.commission_amount_kobo || 0), 0),
+        commissions_paid_kobo: allComms.filter((c) => c.status === "paid").reduce((s, c) => s + Number(c.commission_amount_kobo || 0), 0),
+        commissions_reversed_kobo: allComms.filter((c) => c.status === "reversed").reduce((s, c) => s + Number(c.commission_amount_kobo || 0), 0),
+        recent_paid_referrals_7d: (referrals || []).filter(
+          (r) => r.first_paid_at && Date.now() - new Date(r.first_paid_at).getTime() <= 7 * 24 * 60 * 60 * 1e3
+        ).length
+      };
+      return sendJson(res, 200, {
+        ok: true,
+        settings,
+        summary,
+        ambassadors: ambList,
+        referrals: refList,
+        commissions: commList,
+        payouts: payoutList,
+        fraud_flags: fraudFlags || [],
+        rejections: rejections || [],
+        audit_logs: auditLogs || []
+      });
+    }
+    if (req.method === "POST") {
+      const body = await readJson(req).catch(() => ({}));
+      const action = String(body.action || "");
+      if (action === "update_settings") {
+        const update = { updated_by: adminProfileId, updated_at: (/* @__PURE__ */ new Date()).toISOString() };
+        if (typeof body.referrals_enabled === "boolean") update.referrals_enabled = body.referrals_enabled;
+        if (body.commission_rate_bps !== void 0) {
+          const bps = Math.round(Number(body.commission_rate_bps));
+          if (bps < 0 || bps > 5e3) return sendJson(res, 400, { error: "Commission rate must be between 0% and 50%." });
+          update.commission_rate_bps = bps;
+        }
+        if (body.commission_base === "gross" || body.commission_base === "net") {
+          update.commission_base = body.commission_base;
+        }
+        if (["first_payment", "months", "lifetime"].includes(body.commission_mode)) {
+          update.commission_mode = body.commission_mode;
+        }
+        if (body.commission_months !== void 0) {
+          update.commission_months = Math.min(120, Math.max(1, Math.round(Number(body.commission_months))));
+        }
+        if (body.hold_days !== void 0) {
+          update.hold_days = Math.min(180, Math.max(0, Math.round(Number(body.hold_days))));
+        }
+        if (body.min_payout_kobo !== void 0) {
+          update.min_payout_kobo = Math.max(0, Math.round(Number(body.min_payout_kobo)));
+        }
+        if (body.referred_user_reward_days !== void 0) {
+          update.referred_user_reward_days = Math.min(90, Math.max(0, Math.round(Number(body.referred_user_reward_days))));
+        }
+        if (body.late_code_window_days !== void 0) {
+          update.late_code_window_days = Math.min(90, Math.max(0, Math.round(Number(body.late_code_window_days))));
+        }
+        if (body.payout_fee_payer === "ambassador" || body.payout_fee_payer === "platform") {
+          update.payout_fee_payer = body.payout_fee_payer;
+        }
+        if (body.rounding_mode === "half_up" || body.rounding_mode === "floor") {
+          update.rounding_mode = body.rounding_mode;
+        }
+        const { data, error } = await sb.from("referral_settings").update(update).eq("id", 1).select("*").single();
+        if (error) throw error;
+        return sendJson(res, 200, { ok: true, settings: data, message: "Referral rules saved (applies to new payments)." });
+      }
+      if (action === "update_ambassador") {
+        const ambassadorId = String(body.ambassador_id || "");
+        if (!ambassadorId) return sendJson(res, 400, { error: "ambassador_id is required." });
+        const { data: existing } = await sb.from("ambassadors").select("*").eq("id", ambassadorId).maybeSingle();
+        if (!existing) return sendJson(res, 404, { error: "Ambassador not found." });
+        const updates = { updated_at: (/* @__PURE__ */ new Date()).toISOString() };
+        if (["pending", "approved", "suspended"].includes(body.status)) {
+          updates.status = body.status;
+          if (body.status === "approved") {
+            updates.approved_by = adminProfileId;
+            updates.approved_at = (/* @__PURE__ */ new Date()).toISOString();
+            updates.suspended_reason = null;
+          } else if (body.status === "suspended") {
+            updates.suspended_reason = String(body.reason || "Suspended by admin").slice(0, 200);
+          }
+        }
+        if (body.commission_rate_bps_override !== void 0) {
+          if (body.commission_rate_bps_override === null || body.commission_rate_bps_override === "") {
+            updates.commission_rate_bps_override = null;
+          } else {
+            const bps = Math.round(Number(body.commission_rate_bps_override));
+            if (bps < 0 || bps > 5e3) return sendJson(res, 400, { error: "Override rate must be between 0% and 50%." });
+            updates.commission_rate_bps_override = bps;
+          }
+        }
+        if (body.vanity_code !== void 0) {
+          const vanity = normalizeReferralCode(body.vanity_code);
+          if (!vanity) {
+            updates.vanity_code = null;
+          } else {
+            if (!isValidReferralCodeFormat(vanity)) {
+              return sendJson(res, 400, { error: "Vanity code must be 4\u201332 uppercase letters, digits, or hyphens (e.g. MSSN-LOKOJA)." });
+            }
+            const { data: taken } = await sb.from("referral_codes").select("id, user_id").ilike("code", vanity).maybeSingle();
+            if (taken && taken.user_id !== existing.user_id) {
+              return sendJson(res, 409, { error: `Vanity code ${vanity} is already taken.` });
+            }
+            if (!taken) {
+              await sb.from("referral_codes").update({ is_active: false }).eq("user_id", existing.user_id).eq("is_vanity", true);
+              await sb.from("referral_codes").insert({
+                user_id: existing.user_id,
+                code: vanity,
+                is_vanity: true,
+                is_active: true,
+                created_by: adminProfileId
+              });
+            }
+            updates.vanity_code = vanity;
+          }
+        }
+        const { data: updated, error } = await sb.from("ambassadors").update(updates).eq("id", ambassadorId).select("*").single();
+        if (error) throw error;
+        await writeReferralAuditLog({
+          actorUserId: adminProfileId,
+          actorRole: "admin",
+          action: "ambassador_updated",
+          entityType: "ambassador",
+          entityId: ambassadorId,
+          oldValues: { status: existing.status, vanity_code: existing.vanity_code, override: existing.commission_rate_bps_override },
+          newValues: updates
+        });
+        return sendJson(res, 200, { ok: true, ambassador: updated, message: "Ambassador updated." });
+      }
+      if (action === "release_matured") {
+        const { data: count, error } = await sb.rpc("release_matured_commissions");
+        if (error) throw error;
+        return sendJson(res, 200, {
+          ok: true,
+          released_count: Number(count || 0),
+          message: `Released ${count || 0} matured commission(s) to available balance.`
+        });
+      }
+      if (action === "reverse_commission") {
+        const paymentId = String(body.payment_id || "");
+        const reason = String(body.reason || "manual_admin_reversal").slice(0, 200);
+        if (!paymentId) return sendJson(res, 400, { error: "payment_id is required." });
+        const { data, error } = await sb.rpc("reverse_payment_commission", {
+          p_payment_id: paymentId,
+          p_new_payment_status: "refunded",
+          p_reason: reason
+        });
+        if (error) throw error;
+        return sendJson(res, 200, { ok: true, result: data, message: "Commission reversal processed." });
+      }
+      if (action === "payout_action") {
+        const payoutId = String(body.payout_id || "");
+        const payoutAction = String(body.payout_action || "");
+        const transferRef = String(body.transfer_reference || "").trim().slice(0, 120);
+        const notes = String(body.admin_notes || "").trim().slice(0, 240);
+        const { data: payout } = await sb.from("payouts").select("*").eq("id", payoutId).maybeSingle();
+        if (!payout) return sendJson(res, 404, { error: "Payout not found." });
+        if (payoutAction === "approve") {
+          if (payout.status !== "requested") return sendJson(res, 400, { error: "Only requested payouts can be approved." });
+          const { data, error } = await sb.from("payouts").update({
+            status: "approved",
+            approved_by: adminProfileId,
+            approved_at: (/* @__PURE__ */ new Date()).toISOString(),
+            admin_notes: notes || payout.admin_notes,
+            updated_at: (/* @__PURE__ */ new Date()).toISOString()
+          }).eq("id", payoutId).select("*").single();
+          if (error) throw error;
+          await writeReferralAuditLog({
+            actorUserId: adminProfileId,
+            actorRole: "admin",
+            action: "payout_approved",
+            entityType: "payout",
+            entityId: payoutId,
+            newValues: { status: "approved" }
+          });
+          return sendJson(res, 200, { ok: true, payout: data, message: "Payout approved. Ready for bank transfer CSV export." });
+        }
+        if (payoutAction === "mark_paid") {
+          if (!["requested", "approved"].includes(payout.status)) {
+            return sendJson(res, 400, { error: "Only requested or approved payouts can be marked paid." });
+          }
+          if (!payout.is_donation && !transferRef) {
+            return sendJson(res, 400, { error: "Please enter the bank transfer reference before marking paid." });
+          }
+          const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+          const { data, error } = await sb.from("payouts").update({
+            status: "paid",
+            transfer_reference: transferRef || "DONATION-INTERNAL",
+            paid_by: adminProfileId,
+            paid_at: nowIso,
+            admin_notes: notes || payout.admin_notes,
+            updated_at: nowIso
+          }).eq("id", payoutId).select("*").single();
+          if (error) throw error;
+          await sb.from("commissions").update({ status: "paid", paid_at: nowIso, updated_at: nowIso }).eq("payout_id", payoutId).eq("status", "available");
+          await writeReferralAuditLog({
+            actorUserId: adminProfileId,
+            actorRole: "admin",
+            action: "payout_marked_paid",
+            entityType: "payout",
+            entityId: payoutId,
+            newValues: { status: "paid", transfer_reference: transferRef || "DONATION-INTERNAL" }
+          });
+          return sendJson(res, 200, { ok: true, payout: data, message: "Payout marked as paid." });
+        }
+        if (payoutAction === "reject") {
+          if (!["requested", "approved"].includes(payout.status)) {
+            return sendJson(res, 400, { error: "Only requested or approved payouts can be rejected." });
+          }
+          const { data, error } = await sb.from("payouts").update({
+            status: "rejected",
+            admin_notes: notes || "Rejected by admin",
+            updated_at: (/* @__PURE__ */ new Date()).toISOString()
+          }).eq("id", payoutId).select("*").single();
+          if (error) throw error;
+          await sb.from("commissions").update({ payout_id: null, updated_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("payout_id", payoutId).eq("status", "available");
+          await writeReferralAuditLog({
+            actorUserId: adminProfileId,
+            actorRole: "admin",
+            action: "payout_rejected",
+            entityType: "payout",
+            entityId: payoutId,
+            newValues: { status: "rejected", reason: notes }
+          });
+          return sendJson(res, 200, { ok: true, payout: data, message: "Payout rejected and commissions returned to available balance." });
+        }
+        return sendJson(res, 400, { error: "Invalid payout_action." });
+      }
+      if (action === "resolve_fraud_flag") {
+        const flagId = String(body.flag_id || "");
+        const newStatus = ["reviewed", "dismissed", "confirmed"].includes(body.status) ? body.status : "reviewed";
+        const { data, error } = await sb.from("referral_fraud_flags").update({
+          status: newStatus,
+          reviewed_by: adminProfileId,
+          reviewed_at: (/* @__PURE__ */ new Date()).toISOString()
+        }).eq("id", flagId).select("*").single();
+        if (error) throw error;
+        await writeReferralAuditLog({
+          actorUserId: adminProfileId,
+          actorRole: "admin",
+          action: "fraud_flag_resolved",
+          entityType: "referral_fraud_flag",
+          entityId: flagId,
+          newValues: { status: newStatus }
+        });
+        return sendJson(res, 200, { ok: true, flag: data });
+      }
+      return sendJson(res, 400, { error: "Unknown admin referral action." });
+    }
+    return sendJson(res, 405, { error: "Method not allowed" });
+  } catch (err) {
+    console.error("[admin/referrals] Error:", err);
+    return sendJson(res, 500, { error: err?.message || "Admin referral server error" });
+  }
 }
 
 // backend/diag.ts
@@ -7553,11 +8805,13 @@ var routes = [
   [/^\/api\/admin\/supabase-backgrounds$/, supabase_backgrounds_default],
   [/^\/api\/adhan-voices$/, adhan_voices_default],
   [/^\/api\/admin\/adhan-voices$/, adhan_voices_default2],
+  [/^\/api\/referrals(\/.*)?$/, handler33],
+  [/^\/api\/admin\/referrals(\/.*)?$/, handler34],
   [/^\/api\/push(\/.*)?$/, push_default],
   [/^\/api\/diag$/, diagHandler],
   [/^\/api\/media(\/.*)?$/, mediaHandler]
 ];
-var handler33 = async (req, res) => {
+var handler35 = async (req, res) => {
   const url = (req.url || "").split("?")[0];
   const match = routes.find(([pattern]) => pattern.test(url));
   if (!match) {
@@ -7572,7 +8826,7 @@ var handler33 = async (req, res) => {
     }
   }
 };
-var index_default = handler33;
+var index_default = handler35;
 export {
   index_default as default
 };

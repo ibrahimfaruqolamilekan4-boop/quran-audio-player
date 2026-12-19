@@ -7,10 +7,14 @@ import {
   getPlanByCode,
   getPaymentByTxRef,
   createPaymentRecord,
-  updatePaymentStatus,
-  activateUserPremium,
+  completeVerifiedPaymentAndCommission,
 } from '../lib/supabase-server';
 import { getFlutterwaveSecretKey } from '../lib/flutterwave';
+import {
+  extractFlutterwaveFeeAndSettlement,
+  getReferralSettingsServer,
+  nairaToKobo,
+} from '../lib/referrals-server';
 
 interface VerifyRequestBody {
   transaction_id?: string | number;
@@ -48,8 +52,9 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     let verifiedCurrency = 'NGN';
     let verifiedTxRef = tx_ref || '';
     let flwRef: string | null = null;
+    let flwPayloadData: any = null;
 
-    if (flwSecretKey) {
+    if (flwSecretKey && !flwSecretKey.includes('placeholder')) {
       // 2. Call official Flutterwave v3 transaction verification endpoint
       const flwRes = await fetch(
         `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(txIdStr)}/verify`,
@@ -79,6 +84,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       verifiedCurrency = (flwData?.data?.currency || 'NGN').toUpperCase();
       verifiedTxRef = flwData?.data?.tx_ref || verifiedTxRef;
       flwRef = flwData?.data?.flw_ref || null;
+      flwPayloadData = flwData?.data || null;
       isVerified = true;
     } else {
       // In sandbox/development when FLW_SECRET_KEY is not yet populated in .env,
@@ -107,19 +113,24 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       });
     }
 
-    // 5. Create or update payment record
+    // 5. Ensure payment record exists and check idempotency before granting Premium
     const finalTxRef = verifiedTxRef || `qf-card-${Date.now()}-${user.uid.slice(0, 8)}`;
     const existing = await getPaymentByTxRef(finalTxRef);
+    const finalStatus = verifiedAmount > plan.amount ? 'overpaid' : 'successful';
 
-    if (existing) {
-      await updatePaymentStatus(finalTxRef, {
-        status: verifiedAmount > plan.amount ? 'overpaid' : 'successful',
-        flw_id: txIdStr,
-        flw_ref: flwRef,
-        amount_paid: verifiedAmount,
-        paid_at: new Date().toISOString(),
+    if (existing && (existing.status === 'successful' || existing.status === 'overpaid')) {
+      return sendJson(res, 200, {
+        ok: true,
+        success: true,
+        isPremium: true,
+        alreadyProcessed: true,
+        amount: verifiedAmount,
+        plan: plan.code,
+        message: 'Premium membership is already active for this payment.',
       });
-    } else {
+    }
+
+    if (!existing) {
       await createPaymentRecord({
         user_id: user.uid,
         plan_code: plan.code,
@@ -127,7 +138,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         currency: plan.currency || 'NGN',
         tx_ref: finalTxRef,
         method: 'card',
-        status: verifiedAmount > plan.amount ? 'overpaid' : 'successful',
+        status: 'pending',
         flw_id: txIdStr,
         flw_ref: flwRef,
         expiry_date: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
@@ -138,20 +149,37 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       });
     }
 
-    // 6. Activate premium with duration stacking
-    const { isPremium, expiresAt } = await activateUserPremium(
-      user.uid,
-      user.email,
-      plan.code,
-      plan.duration_days,
-      txIdStr
+    // 6. Atomically update payment, stack Premium, and create idempotent referral commission
+    const verifiedByApi = Boolean(flwSecretKey && !flwSecretKey.includes('placeholder'));
+    const feeDetails = extractFlutterwaveFeeAndSettlement(
+      flwPayloadData,
+      nairaToKobo(verifiedAmount),
+      await getReferralSettingsServer()
     );
+
+    const outcome = await completeVerifiedPaymentAndCommission({
+      txRef: finalTxRef,
+      finalStatus,
+      flwId: txIdStr,
+      flwRef,
+      amountPaid: verifiedAmount,
+      appFeeKobo: feeDetails.appFeeKobo,
+      amountSettledKobo: feeDetails.amountSettledKobo,
+      flwPaymentType: feeDetails.paymentType,
+      paymentFingerprintHash: feeDetails.paymentFingerprintHash,
+      durationDays: plan.duration_days,
+      verifiedByFlwApi: verifiedByApi,
+      userId: user.uid,
+      userEmail: user.email,
+      planCode: plan.code,
+    });
 
     return sendJson(res, 200, {
       ok: true,
       success: true,
-      isPremium,
-      expiresAt,
+      isPremium: outcome.isPremium,
+      expiresAt: outcome.expiresAt,
+      bonusDaysGranted: outcome.bonusDaysGranted,
       amount: verifiedAmount,
       plan: plan.code,
       message: 'Premium membership activated successfully!',

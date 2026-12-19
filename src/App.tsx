@@ -23,7 +23,16 @@ import { PrayerTimesView } from './views/PrayerTimesView';
 import { QiblaView } from './views/QiblaView';
 import { AzkarView } from './views/AzkarView';
 import { DiagnosticsView } from './views/DiagnosticsView';
+import { AmbassadorView } from './views/AmbassadorView';
+import { ReferralInfoView } from './views/ReferralInfoView';
 import { getChapters } from './lib/api';
+import {
+  captureReferralCodeFromUrl,
+  getPendingReferralCode,
+  clearPendingReferralCode,
+  attributeReferralCode,
+  fetchPublicReferralConfig,
+} from './lib/referrals';
 import { DEFAULT_RECITER_ID } from './lib/constants';
 import { Palette } from 'lucide-react';
 import { PWAInstallHeader } from './components/PWAInstallHeader';
@@ -31,6 +40,56 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 import { AdhanSchedulerOverlay } from './components/AdhanSchedulerOverlay';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { Sun, Moon } from 'lucide-react';
+
+/** Captures ?ref=CODE across any landing route and attributes it after email or Google OAuth sign-in. */
+function ReferralCaptureBridge() {
+  const { user, role } = useAuth();
+  const location = useLocation();
+  const attemptedRef = useRef<string>('');
+
+  useEffect(() => {
+    captureReferralCodeFromUrl();
+  }, [location.search]);
+
+  useEffect(() => {
+    if (!user?.uid) return;
+    const pending = getPendingReferralCode();
+    if (!pending) return;
+    const attemptKey = `${user.uid}:${pending}`;
+    if (attemptedRef.current === attemptKey) return;
+    attemptedRef.current = attemptKey;
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const cfg = await fetchPublicReferralConfig();
+        if (cancelled) return;
+        if (!cfg?.config?.referrals_enabled && role !== 'admin') return;
+        await attributeReferralCode(pending, 'google_oauth');
+        clearPendingReferralCode();
+      } catch (err: any) {
+        const msg = String(err?.message || '').toLowerCase();
+        // Clear terminal rejections so we don't retry forever
+        if (
+          msg.includes('already') ||
+          msg.includes('yourself') ||
+          msg.includes('does not exist') ||
+          msg.includes('suspended') ||
+          msg.includes('same device') ||
+          msg.includes('invalid')
+        ) {
+          clearPendingReferralCode();
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid, role]);
+
+  return null;
+}
 
 function ProtectedRoute({ children, adminOnly = false }: { children: React.ReactNode, adminOnly?: boolean }) {
   const { user, role, loading } = useAuth();
@@ -103,6 +162,8 @@ function DashboardLayout() {
             <Route path="reciters" element={<RecitersHubView />} />
             <Route path="insights" element={<InsightsView />} />
             <Route path="settings" element={<SettingsView />} />
+            <Route path="referrals" element={<AmbassadorView />} />
+            <Route path="ambassador" element={<AmbassadorView />} />
             <Route path="premium" element={<PremiumView />} />
             <Route path="player" element={<FullPlayerPage />} />
             <Route path="diag" element={<DiagnosticsView />} />
@@ -196,6 +257,7 @@ export default function App() {
     <AppErrorBoundary>
       <BrowserRouter>
         <AuthProvider>
+          <ReferralCaptureBridge />
           <PlayerProvider>
             <div className="flex flex-col min-h-screen relative selection:bg-teal-500/30 selection:text-teal-200">
               <QuranicPremiumBackground />
@@ -220,6 +282,9 @@ export default function App() {
                   <Route path="/" element={<LandingView />} />
                   <Route path="/auth" element={<AuthView />} />
                   <Route path="/diag" element={<DiagnosticsView />} />
+                  <Route path="/referrals/terms" element={<ReferralInfoView tab="terms" />} />
+                  <Route path="/referrals/faq" element={<ReferralInfoView tab="faq" />} />
+                  <Route path="/referrals/privacy" element={<ReferralInfoView tab="privacy" />} />
                   <Route path="/dashboard/*" element={<DashboardLayout />} />
                   <Route path="/admin" element={<ProtectedRoute adminOnly><AdminView /></ProtectedRoute>} />
                   <Route path="/premium" element={<Navigate to="/dashboard/premium" replace />} />

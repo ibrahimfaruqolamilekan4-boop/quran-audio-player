@@ -25,6 +25,7 @@ import {
 import type { Reciter, Chapter } from '../../types';
 
 import { ProfileSection } from './ProfileSection';
+import { ReferralCard } from '../../components/ReferralCard';
 import { ReciterManager, SECTION_OPTIONS } from './ReciterManager';
 import { SurahUploadManager } from './SurahUploadManager';
 import { BackgroundManager } from './BackgroundManager';
@@ -556,13 +557,16 @@ export function SettingsView() {
       {/* Tab Panels */}
       <div>
         {effectiveTab === 'profile' && (
-          <ProfileSection
-            user={user}
-            isAdmin={isAdmin}
-            onSignOut={logOut}
-            onRefreshUser={refreshUser}
-            showToast={showToast}
-          />
+          <div className="space-y-6">
+            <ProfileSection
+              user={user}
+              isAdmin={isAdmin}
+              onSignOut={logOut}
+              onRefreshUser={refreshUser}
+              showToast={showToast}
+            />
+            <ReferralCard />
+          </div>
         )}
 
         {effectiveTab === 'reciters' && (
