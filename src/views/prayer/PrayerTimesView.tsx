@@ -56,8 +56,7 @@ export const PRAYER_NAMES = [
 ];
 
 export function PrayerTimesView() {
-  const { user } = useAuth();
-  const isPremiumUser = Boolean((user as any)?.is_premium || (user as any)?.isPremium);
+  const { user, isPremium: isPremiumUser } = useAuth();
   const {
     location,
     isRequestingGps,

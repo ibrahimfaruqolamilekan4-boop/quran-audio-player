@@ -31,6 +31,7 @@ import { SurahUploadManager } from './SurahUploadManager';
 import { BackgroundManager } from './BackgroundManager';
 import { AdminUsersSection } from './AdminUsersSection';
 import { AddReciterModal } from './components/AddReciterModal';
+import { SubscriptionModal } from '../../components/SubscriptionModal';
 
 export type SettingsTab = 'profile' | 'reciters' | 'atmosphere' | 'admin';
 
@@ -51,7 +52,7 @@ export function SettingsView() {
     syncLocalAssetsToCloud,
   } = usePlayer();
 
-  const { user, role, logOut, refreshUser } = useAuth();
+  const { user, role, isPremium, logOut, refreshUser } = useAuth();
 
   const isAdmin = Boolean(
     user &&
@@ -67,8 +68,9 @@ export function SettingsView() {
   const [uploadingSurahId, setUploadingSurahId] = useState<number | null>(null);
   const [uploadProgress, setUploadProgress] = useState(0);
 
-  // Add Reciter Modal
+  // Add Reciter Modal & Premium Upsell
   const [showAddReciterModal, setShowAddReciterModal] = useState(false);
+  const [showPremiumModal, setShowPremiumModal] = useState(false);
   const [addReciterError, setAddReciterError] = useState('');
   const [isSubmittingReciter, setIsSubmittingReciter] = useState(false);
 
@@ -595,7 +597,13 @@ export function SettingsView() {
                 onPhotoUpload={handleReciterPhotoUpload}
                 onSaveBio={handleSaveBio}
                 onDeleteCustomReciter={handleDeleteCustomReciter}
-                onOpenAddModal={() => setShowAddReciterModal(true)}
+                onOpenAddModal={() => {
+                  if (!isPremium && !isAdmin) {
+                    setShowPremiumModal(true);
+                    return;
+                  }
+                  setShowAddReciterModal(true);
+                }}
               />
             )}
           </section>
@@ -631,6 +639,12 @@ export function SettingsView() {
         isSubmitting={isSubmittingReciter}
         error={addReciterError}
         sectionOptions={SECTION_OPTIONS}
+      />
+
+      <SubscriptionModal
+        isOpen={showPremiumModal}
+        onClose={() => setShowPremiumModal(false)}
+        featureName="Custom Reciter Uploads"
       />
     </motion.div>
   );

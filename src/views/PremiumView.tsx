@@ -316,12 +316,17 @@ export function PremiumView() {
   };
 
   // Expiry date calculation & reminder banners
+  const isAdminAccount = Boolean(
+    user &&
+      (user.role === 'admin' ||
+        user.email?.toLowerCase() === 'ibrahimfaruqolamilekan4@gmail.com')
+  );
   const expiryDate = user?.premium_expires_at ? new Date(user.premium_expires_at) : null;
   const now = Date.now();
   const msRemaining = expiryDate ? expiryDate.getTime() - now : 0;
   const daysRemaining = Math.max(0, Math.ceil(msRemaining / (1000 * 60 * 60 * 24)));
-  const isExpiringSoon = isPremium && daysRemaining <= 7 && daysRemaining > 0;
-  const isExpired = user?.is_premium && msRemaining <= 0;
+  const isExpiringSoon = !isAdminAccount && isPremium && daysRemaining <= 7 && daysRemaining > 0;
+  const isExpired = !isAdminAccount && !isPremium && Boolean(user?.is_premium) && msRemaining <= 0;
 
   return (
     <div className="min-h-screen bg-[#060913] text-slate-100 p-4 sm:p-8 space-y-8 max-w-5xl mx-auto pb-32">
@@ -428,11 +433,19 @@ export function PremiumView() {
               }`}
             />
             <span className="text-lg font-bold text-white">
-              {isPremium ? 'Active Sanctuary Member' : 'Free Tier Account'}
+              {isAdminAccount
+                ? 'Admin Lifetime Premium (Free)'
+                : isPremium
+                ? 'Active Sanctuary Member'
+                : 'Free Tier Account'}
             </span>
           </div>
           <p className="text-xs text-slate-400 mt-1">
-            {isPremium && expiryDate ? (
+            {isAdminAccount ? (
+              <span className="text-emerald-300 font-medium">
+                Complimentary Master Admin Access — all Premium features unlocked with no payment required.
+              </span>
+            ) : isPremium && expiryDate ? (
               <>
                 Valid until <strong className="text-slate-200">{expiryDate.toLocaleDateString()}</strong> ({daysRemaining} days remaining).
               </>
@@ -442,7 +455,7 @@ export function PremiumView() {
           </p>
         </div>
 
-        {isPremium && (
+        {isPremium && !isAdminAccount && (
           <div className="flex items-center gap-3">
             <button
               type="button"

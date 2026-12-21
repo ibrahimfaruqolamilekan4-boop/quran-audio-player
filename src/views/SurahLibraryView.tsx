@@ -10,7 +10,7 @@ import type { Chapter } from '../types';
 
 export function SurahLibraryView() {
   const { chapters, playChapter, currentChapter, currentReciter, allReciters, isPlaying, togglePlayPause } = usePlayer();
-  const { user } = useAuth();
+  const { user, isPremium } = useAuth();
   const [search, setSearch] = useState('');
   const [downloadedMap, setDownloadedMap] = useState<Record<number, boolean>>({});
   const [showSubModal, setShowSubModal] = useState(false);
@@ -137,7 +137,7 @@ export function SurahLibraryView() {
             )}
           </div>
 
-          {!user?.is_premium && (
+          {!isPremium && (
             <button
               type="button"
               onClick={() => setShowSubModal(true)}

@@ -131,7 +131,13 @@ export function getOfflineCacheUrl(surahId: number, reciterId: string, moshafId?
 /** Check if user's subscription is currently active (or admin) */
 export function isPremiumActive(user: AppUser | null | undefined): boolean {
   if (!user) return false;
-  if (user.role === 'admin' || user.subscription_plan === 'lifetime') return true;
+  if (
+    user.role === 'admin' ||
+    user.subscription_plan === 'lifetime' ||
+    user.email?.toLowerCase() === 'ibrahimfaruqolamilekan4@gmail.com'
+  ) {
+    return true;
+  }
   if (!user.is_premium) return false;
   if (user.premium_expires_at) {
     const exp = new Date(user.premium_expires_at).getTime();
