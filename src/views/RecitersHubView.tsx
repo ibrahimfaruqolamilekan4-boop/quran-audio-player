@@ -1,4 +1,5 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { usePlayer } from '../context/PlayerContext';
 import { ReciterAvatar } from '../components/ReciterAvatar';
 import {
@@ -84,7 +85,22 @@ export function RecitersHubView() {
   const [selectedSection, setSelectedSection] = useState<string>('All');
   const [selectedCountry, setSelectedCountry] = useState<string>('All');
   const [selectedRiwaya, setSelectedRiwaya] = useState<string>('All');
-  const [selectedReciter, setSelectedReciter] = useState<string | null>(null);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [selectedReciter, setSelectedReciterState] = useState<string | null>(() => searchParams.get('reciter'));
+  const setSelectedReciter = (id: string | null) => {
+    setSelectedReciterState(id);
+    if (id) {
+      setSearchParams({ reciter: id });
+    } else {
+      setSearchParams({}, { replace: true });
+    }
+  };
+  useEffect(() => {
+    const paramId = searchParams.get('reciter');
+    if (paramId !== selectedReciter) {
+      setSelectedReciterState(paramId);
+    }
+  }, [searchParams]);
   const [downloadedMap, setDownloadedMap] = useState<Record<number, boolean>>({});
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
   const [offlineNotice, setOfflineNotice] = useState<string | null>(null);

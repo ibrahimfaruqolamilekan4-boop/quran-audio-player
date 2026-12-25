@@ -28,6 +28,8 @@ export interface FeatureFlagsState {
   nativeOfflineAdhanEngine: boolean;
   /** Referral & Ambassador Program (default OFF; admin override enabled) */
   referralsEnabled: boolean;
+  /** Navigation v2: Unified top-left drawer + 4-tab bottom bar + desktop sidebar (default OFF; admin override) */
+  navV2: boolean;
 }
 
 export interface FeatureFlagMetadata {
@@ -140,6 +142,17 @@ export const FEATURE_FLAG_CATALOG: FeatureFlagMetadata[] = [
     rollbackPlan:
       'Toggle off `referrals_enabled` in Admin → Referrals (or `UPDATE public.referral_settings SET referrals_enabled = false WHERE id = 1;`). Existing payments and auth are unaffected.',
   },
+  {
+    key: 'navV2',
+    label: 'Unified Navigation v2 (nav_v2)',
+    phase: 'Navigation v2',
+    description:
+      'Replaces mixed top/bottom nav with a top-left menu drawer (RTL-aware, persistent sidebar on >=1024px) and exactly four permanent bottom tabs: Explore, Surah, Premium, Settings.',
+    rolloutPercentage: 0,
+    defaultEnabled: false,
+    rollbackPlan:
+      'Toggle off `navV2` in /diag (kill switch) or revert the feat/nav-v2 branch. Legacy TopNav and Sidebar remain intact underneath with zero route changes.',
+  },
 ];
 
 const STORAGE_KEY = 'nooraya_feature_flags_v1';
@@ -155,6 +168,7 @@ const DEFAULT_FLAGS: FeatureFlagsState = {
   closedAppWebPushEngine: true,
   nativeOfflineAdhanEngine: true,
   referralsEnabled: false,
+  navV2: false,
 };
 
 /**
@@ -178,7 +192,10 @@ export function getDeviceRolloutBucket(): number {
 
 let memoryOverrides: Partial<FeatureFlagsState> = {};
 
-export function getFeatureFlags(userEmail?: string | null): FeatureFlagsState {
+export function getFeatureFlags(
+  userEmail?: string | null,
+  isAdminRole?: boolean
+): FeatureFlagsState {
   try {
     let overrides: Partial<FeatureFlagsState> = { ...memoryOverrides };
     if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
@@ -188,6 +205,7 @@ export function getFeatureFlags(userEmail?: string | null): FeatureFlagsState {
       }
     }
     const isAdminUser =
+      Boolean(isAdminRole) ||
       Boolean(userEmail && userEmail.toLowerCase() === ADMIN_EMAIL);
     const bucket = getDeviceRolloutBucket();
 
@@ -210,9 +228,10 @@ export function getFeatureFlags(userEmail?: string | null): FeatureFlagsState {
 
 export function isFeatureEnabled(
   key: keyof FeatureFlagsState,
-  userEmail?: string | null
+  userEmail?: string | null,
+  isAdminRole?: boolean
 ): boolean {
-  return getFeatureFlags(userEmail)[key];
+  return getFeatureFlags(userEmail, isAdminRole)[key];
 }
 
 export function setFeatureFlagOverride(

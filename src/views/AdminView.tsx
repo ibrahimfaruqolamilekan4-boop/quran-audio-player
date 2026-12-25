@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { appApi } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import { fetchAdminProfiles, updateProfileAdmin, subscribeToProfiles, type ProfileRow } from '../lib/supabase';
@@ -49,6 +50,7 @@ import { CoverageReportAdmin } from './admin/CoverageReportAdmin';
 import { BarChart3 } from 'lucide-react';
 
 type TabId = 'reciters' | 'recitations' | 'coverage' | 'backgrounds' | 'adhan' | 'media' | 'users' | 'plans' | 'payments' | 'referrals';
+const VALID_TABS: readonly TabId[] = ['reciters', 'recitations', 'coverage', 'backgrounds', 'adhan', 'media', 'users', 'plans', 'payments', 'referrals'];
 
 type Toast = (message: string, type?: 'success' | 'error') => void;
 type AskConfirm = (title: string, message: string, onConfirm: () => Promise<void> | void) => void;
@@ -63,7 +65,25 @@ export function AdminView() {
     refreshGlobalCatalog,
   } = usePlayer();
 
-  const [activeTab, setActiveTab] = useState<TabId>('reciters');
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialTab = searchParams.get('tab') as TabId | null;
+  const [activeTab, setActiveTabState] = useState<TabId>(
+    initialTab && VALID_TABS.includes(initialTab) ? initialTab : 'reciters'
+  );
+  const setActiveTab = useCallback(
+    (next: TabId) => {
+      setActiveTabState(next);
+      setSearchParams({ tab: next }, { replace: true });
+    },
+    [setSearchParams]
+  );
+  useEffect(() => {
+    const param = searchParams.get('tab') as TabId | null;
+    if (param && VALID_TABS.includes(param) && param !== activeTab) {
+      setActiveTabState(param);
+    }
+  }, [searchParams]);
 
   // Backend & Media state
   const [users, setUsers] = useState<any[]>([]);
@@ -552,7 +572,15 @@ export function AdminView() {
       {/* Header + tabs */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-[#0A0F1C]/80 backdrop-blur-xl border border-slate-800/80 p-6 rounded-3xl">
         <div className="flex items-center gap-4">
-          <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-amber-500/20 to-amber-600/20 border border-amber-500/30 flex items-center justify-center text-amber-400 shadow-[0_0_20px_rgba(245,158,11,0.15)]">
+          <button
+            type="button"
+            onClick={() => navigate('/dashboard/home')}
+            aria-label="Back to app"
+            className="min-w-[44px] min-h-[44px] rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 flex items-center justify-center text-slate-200 cursor-pointer shrink-0"
+          >
+            <ChevronLeft size={20} className="rtl:rotate-180" />
+          </button>
+          <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-amber-500/20 to-amber-600/20 border border-amber-500/30 flex items-center justify-center text-amber-400 shadow-[0_0_20px_rgba(245,158,11,0.15)] shrink-0">
             <Shield size={24} />
           </div>
           <div>
