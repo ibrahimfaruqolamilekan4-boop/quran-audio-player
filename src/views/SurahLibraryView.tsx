@@ -1,7 +1,10 @@
 import React, { useState, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { usePlayer } from '../context/PlayerContext';
 import { useAuth } from '../context/AuthContext';
-import { Search, Play, Pause, AlignLeft, CheckCircle2, Sparkles, WifiOff } from 'lucide-react';
+import { Search, Play, Pause, AlignLeft, CheckCircle2, Sparkles, WifiOff, Disc3, ChevronRight } from 'lucide-react';
+import { useAppLocale } from '../lib/i18n';
+import { trackNavEvent } from '../lib/navAnalytics';
 import { isSurahDownloaded } from '../lib/offlineManager';
 import { isSurahAvailable } from '../lib/audio';
 import { SurahDownloadButton } from '../components/SurahDownloadButton';
@@ -9,6 +12,8 @@ import { SubscriptionModal } from '../components/SubscriptionModal';
 import type { Chapter } from '../types';
 
 export function SurahLibraryView() {
+  const navigate = useNavigate();
+  const { t } = useAppLocale();
   const { chapters, playChapter, currentChapter, currentReciter, allReciters, isPlaying, togglePlayPause } = usePlayer();
   const { user, isPremium } = useAuth();
   const [search, setSearch] = useState('');
@@ -149,14 +154,33 @@ export function SurahLibraryView() {
           )}
         </div>
 
+        {activeReciter && (
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              data-testid="surah-reciter-chip"
+              onClick={() => {
+                trackNavEvent('nav_item_tap', { itemId: 'reciters', source: 'chip' });
+                navigate('/dashboard/reciters');
+              }}
+              className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 rounded-xl bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-raised)] border border-[var(--border-color-highlight)] text-[var(--text-primary)] text-xs sm:text-sm font-medium transition-colors cursor-pointer"
+            >
+              <Disc3 size={16} className="text-[var(--primary-emerald)] shrink-0" aria-hidden="true" />
+              <span className="truncate max-w-[180px] sm:max-w-[260px]">{activeReciter.name}</span>
+              <span className="text-[var(--text-muted)] text-xs hidden sm:inline">· {t.changeReciter}</span>
+              <ChevronRight size={15} className="text-[var(--text-muted)] rtl:rotate-180 shrink-0" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
         <div className="relative group max-w-2xl">
-          <Search className="absolute left-5 top-1/2 -translate-y-1/2 text-[var(--text-muted)] group-focus-within:text-[var(--primary-emerald)] transition-colors" size={20} />
+          <Search className="absolute start-5 top-1/2 -translate-y-1/2 text-[var(--text-muted)] group-focus-within:text-[var(--primary-emerald)] transition-colors" size={20} />
           <input
             type="text"
             placeholder="Search e.g. Al-Kahf or 18..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            className="w-full bg-[var(--bg-surface)] border border-[var(--border-color-highlight)] rounded-2xl py-4 pl-14 pr-6 text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:border-[var(--primary-emerald)] transition-all text-base shadow-sm"
+            className="w-full bg-[var(--bg-surface)] border border-[var(--border-color-highlight)] rounded-2xl py-4 ps-14 pe-6 text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:border-[var(--primary-emerald)] transition-all text-base shadow-sm"
           />
         </div>
       </header>

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   ChevronDown,
@@ -21,6 +22,8 @@ import { ReciterAvatar } from './ReciterAvatar';
 import { SurahDownloadButton } from './SurahDownloadButton';
 import { useBackgroundVideoSrc } from '../lib/backgrounds';
 import { isFeatureEnabled } from '../lib/featureFlags';
+import { useAppLocale } from '../lib/i18n';
+import { trackNavEvent } from '../lib/navAnalytics';
 import { BackgroundLayer } from './now-playing/BackgroundLayer';
 import { ErrorBanner } from './now-playing/ErrorBanner';
 import { AmbientSoundSheet } from './now-playing/AmbientSoundSheet';
@@ -76,6 +79,8 @@ export function NowPlayingOverlay() {
   } = usePlayer();
 
   const { isPremium } = useAuth();
+  const navigate = useNavigate();
+  const { t } = useAppLocale();
   const reduceMotion = useReducedMotion();
   const close = useCallback(() => setNowPlayingOpen(false), [setNowPlayingOpen]);
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -340,14 +345,26 @@ export function NowPlayingOverlay() {
                   <h2 className="text-2xl sm:text-3xl font-serif text-white font-bold tracking-tight truncate drop-shadow-md">
                     {currentChapter.name_simple}
                   </h2>
-                  <p className="text-xs sm:text-sm text-slate-300 font-medium truncate drop-shadow flex items-center gap-2">
-                    <span>{currentReciter?.name || 'Reciter'}</span>
+                  <div className="text-xs sm:text-sm text-slate-300 font-medium truncate drop-shadow flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="player-reciter-chip"
+                      onClick={() => {
+                        trackNavEvent('nav_item_tap', { itemId: 'reciters', source: 'chip' });
+                        setNowPlayingOpen(false);
+                        navigate('/dashboard/reciters');
+                      }}
+                      className="inline-flex items-center gap-1.5 min-h-[32px] px-2.5 py-0.5 rounded-lg bg-white/10 hover:bg-white/20 border border-white/15 text-white transition-colors cursor-pointer max-w-full"
+                      title={t.changeReciter}
+                    >
+                      <span className="truncate">{currentReciter?.name || 'Reciter'}</span>
+                    </button>
                     {fallbackNotice && (
                       <span className="text-[11px] font-normal text-amber-300 bg-amber-500/20 border border-amber-500/30 px-2 py-0.5 rounded-full shrink-0">
                         Plays via {fallbackNotice.fallbackReciter?.name || 'Fallback'} (unrecorded surah)
                       </span>
                     )}
-                  </p>
+                  </div>
                 </div>
               </div>
 

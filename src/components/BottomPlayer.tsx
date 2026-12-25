@@ -1,5 +1,9 @@
 import { Play, Pause, SkipBack, SkipForward, ChevronUp, AlertCircle } from 'lucide-react';
+import { useLocation } from 'react-router-dom';
 import { usePlayer } from '../context/PlayerContext';
+import { useNavV2 } from '../hooks/useNavV2';
+import { useKeyboardOpen } from '../hooks/useKeyboardOpen';
+import { shouldHideBottomBar } from '../lib/navConfig';
 import { ReciterAvatar } from './ReciterAvatar';
 
 function formatTime(seconds: number) {
@@ -15,6 +19,9 @@ function formatTime(seconds: number) {
  * Features accent gold main play button (#D4AF37).
  */
 export function BottomPlayer() {
+  const location = useLocation();
+  const navV2 = useNavV2();
+  const isKeyboardOpen = useKeyboardOpen();
   const {
     currentChapter,
     currentReciter,
@@ -25,6 +32,7 @@ export function BottomPlayer() {
     fallbackNotice,
     currentTime,
     duration,
+    isNowPlayingOpen,
     togglePlayPause,
     playNextChapter,
     playPreviousChapter,
@@ -33,11 +41,22 @@ export function BottomPlayer() {
   } = usePlayer();
 
   if (!currentChapter) return null;
+  if (navV2 && location.pathname.startsWith('/dashboard/player')) return null;
 
   const progressPercent = duration > 0 ? (currentTime / duration) * 100 : 0;
+  const bottomBarHidden = navV2
+    ? shouldHideBottomBar(location.pathname, { isNowPlayingOpen, isKeyboardOpen })
+    : false;
+  const positionClass = navV2
+    ? `${bottomBarHidden ? 'bottom-[env(safe-area-inset-bottom,0px)]' : 'bottom-[calc(64px+env(safe-area-inset-bottom,0px))]'} lg:bottom-0 start-0 end-0 lg:ms-72`
+    : 'bottom-[calc(60px+env(safe-area-inset-bottom,0px))] md:bottom-0 left-0 right-0 md:ml-72';
+  const heightClass = navV2 ? 'h-20 lg:h-28' : 'h-20 md:h-28';
 
   return (
-    <div className="fixed bottom-[calc(60px+env(safe-area-inset-bottom,0px))] md:bottom-0 left-0 right-0 md:ml-72 h-20 md:h-28 bg-[var(--bg-primary)] border-t border-[var(--border-color-highlight)] z-40 shadow-[0_-4px_24px_rgba(0,0,0,0.45)] transition-colors">
+    <div
+      data-testid="bottom-mini-player"
+      className={`fixed ${positionClass} ${heightClass} bg-[var(--bg-primary)] border-t border-[var(--border-color-highlight)] z-40 shadow-[0_-4px_24px_rgba(0,0,0,0.45)] transition-colors`}
+    >
       {/* Always Visible Progress Bar */}
       <div className="absolute top-0 left-0 w-full -mt-2 group">
         <div className="px-6 md:px-10 flex items-center gap-4 h-4 opacity-0 group-hover:opacity-100 transition-opacity absolute -top-4 w-full justify-between text-[10px] text-[var(--text-muted)] font-mono tracking-widest z-10 pointer-events-none">
@@ -64,7 +83,7 @@ export function BottomPlayer() {
 
       {/* Compact Mini Player */}
       <div
-        className="h-20 md:h-28 px-4 md:px-10 flex items-center justify-between cursor-pointer group pt-1"
+        className={`${heightClass} px-4 md:px-10 flex items-center justify-between cursor-pointer group pt-1`}
         onClick={() => setNowPlayingOpen(true)}
       >
         <div className="flex items-center gap-4 sm:gap-5 flex-1 overflow-hidden">
@@ -161,7 +180,7 @@ export function BottomPlayer() {
           <button
             onClick={() => setNowPlayingOpen(true)}
             aria-label="Open full-screen player"
-            className="p-2 text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors ml-2 hidden md:block group-hover:text-[var(--primary-emerald)] cursor-pointer"
+            className={`p-2 text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors ms-2 ${navV2 ? 'hidden lg:block' : 'hidden md:block'} group-hover:text-[var(--primary-emerald)] cursor-pointer`}
           >
             <ChevronUp size={22} />
           </button>
