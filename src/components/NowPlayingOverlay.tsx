@@ -24,6 +24,7 @@ import { useBackgroundVideoSrc } from '../lib/backgrounds';
 import { isFeatureEnabled } from '../lib/featureFlags';
 import { useAppLocale } from '../lib/i18n';
 import { trackNavEvent } from '../lib/navAnalytics';
+import { useQuranReader } from '../hooks/useQuranReader';
 import { BackgroundLayer } from './now-playing/BackgroundLayer';
 import { ErrorBanner } from './now-playing/ErrorBanner';
 import { AmbientSoundSheet } from './now-playing/AmbientSoundSheet';
@@ -81,6 +82,7 @@ export function NowPlayingOverlay() {
   const { isPremium } = useAuth();
   const navigate = useNavigate();
   const { t } = useAppLocale();
+  const quranReaderEnabled = useQuranReader();
   const reduceMotion = useReducedMotion();
   const close = useCallback(() => setNowPlayingOpen(false), [setNowPlayingOpen]);
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -549,6 +551,15 @@ export function NowPlayingOverlay() {
             onClose={() => setShowAyahReader(false)}
             chapter={currentChapter}
             reciter={currentReciter}
+            onOpenFullReader={
+              quranReaderEnabled && currentChapter
+                ? () => {
+                    setShowAyahReader(false);
+                    setNowPlayingOpen(false);
+                    navigate(`/dashboard/read/${currentChapter.id}`);
+                  }
+                : undefined
+            }
           />
 
           {/* SUBSCRIPTION MODAL SOFT PAYWALL */}

@@ -32,6 +32,7 @@ import { ReferralInfoView } from './views/ReferralInfoView';
 import { DownloadsView } from './views/DownloadsView';
 import { AmbientStudioView } from './views/AmbientStudioView';
 import { HelpView } from './views/HelpView';
+import { QuranReaderView } from './views/QuranReaderView';
 import { getChapters } from './lib/api';
 import {
   captureReferralCodeFromUrl,
@@ -471,6 +472,8 @@ function DashboardLayout({
             <Route path="qibla" element={<QiblaView />} />
             <Route path="hub" element={<HubView />} />
             <Route path="library" element={<SurahLibraryView />} />
+            <Route path="read" element={<Navigate to="read/1" replace />} />
+            <Route path="read/:surahId" element={<QuranReaderView />} />
             <Route path="downloads" element={<DownloadsView />} />
             <Route path="offline" element={<Navigate to="downloads" replace />} />
             <Route path="ambient" element={<AmbientStudioView />} />

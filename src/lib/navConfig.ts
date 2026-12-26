@@ -361,6 +361,9 @@ export function resolveRouteHeaderMeta(
   if (pathname.startsWith('/dashboard/player')) {
     return { titleKey: 'player', isSubPage: true, parentPath: '/dashboard/home' };
   }
+  if (pathname.startsWith('/dashboard/read')) {
+    return { titleKey: 'reader', isSubPage: true, parentPath: '/dashboard/library' };
+  }
 
   for (const item of PRIMARY_BOTTOM_NAV_ITEMS) {
     if (isNavItemActive(item, pathname, search)) {

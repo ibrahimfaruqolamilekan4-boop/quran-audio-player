@@ -85,6 +85,7 @@ export const NAV_TRANSLATIONS = {
       terms: 'Terms of Use',
       diagnostics: 'Diagnostics',
       player: 'Now Playing',
+      reader: 'Read Quran',
     },
   },
   ar: {
@@ -150,6 +151,7 @@ export const NAV_TRANSLATIONS = {
       terms: 'شروط الاستخدام',
       diagnostics: 'التشخيص',
       player: 'قيد التشغيل',
+      reader: 'قراءة القرآن',
     },
   },
 } as const;

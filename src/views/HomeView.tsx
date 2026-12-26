@@ -5,13 +5,23 @@ import { useAuth } from '../context/AuthContext';
 import { AMBIENT_TRACKS } from '../lib/constants';
 import { ReciterAvatar } from '../components/ReciterAvatar';
 import { getUserData, getListeningLogs } from '../lib/storage';
-import { Play, Heart, Clock, MoreVertical, Flame, Trophy, Check, ArrowRight, Sun } from 'lucide-react';
+import { Play, Heart, Clock, MoreVertical, Flame, Trophy, Check, ArrowRight, Sun, BookOpen } from 'lucide-react';
+import { useQuranReader } from '../hooks/useQuranReader';
+import { getLastReadPosition } from '../lib/quranReader';
 
 export function HomeView() {
   const { chapters, playChapter, currentChapter, currentReciter, setReciter, setAmbientTrack, currentAmbient, allReciters } = usePlayer();
   const { user } = useAuth();
   const navigate = useNavigate();
+  const quranReaderEnabled = useQuranReader();
+  const [lastRead, setLastRead] = React.useState(() => getLastReadPosition());
   const userData = getUserData();
+
+  React.useEffect(() => {
+    const sync = () => setLastRead(getLastReadPosition());
+    window.addEventListener('nooraya-reader-last-read-changed', sync);
+    return () => window.removeEventListener('nooraya-reader-last-read-changed', sync);
+  }, []);
   const logs = getListeningLogs();
 
   const firstName = (user?.displayName || user?.email?.split('@')[0] || '').trim().split(/\s+/)[0];
@@ -60,6 +70,31 @@ export function HomeView() {
               <span className="tracking-wide">Daily Azkar & Adhkar</span>
               <ArrowRight size={14} className="text-amber-400/80 group-hover:translate-x-1 transition-transform ml-0.5" />
             </button>
+
+            {quranReaderEnabled && (
+              <button
+                type="button"
+                data-testid="home-continue-reading-btn"
+                onClick={() =>
+                  navigate(
+                    lastRead
+                      ? `/dashboard/read/${lastRead.surahId}?ayah=${lastRead.verseNumber}`
+                      : '/dashboard/read/1'
+                  )
+                }
+                className="inline-flex items-center gap-2.5 px-4 py-2.5 rounded-2xl bg-[var(--bg-surface)] hover:bg-[var(--primary-subtle)] text-[var(--text-primary)] border border-[var(--primary-emerald)]/35 text-sm font-medium transition-colors cursor-pointer group"
+              >
+                <div className="p-1 rounded-lg bg-[var(--primary-subtle)] text-[var(--primary-emerald)]">
+                  <BookOpen size={16} aria-hidden="true" />
+                </div>
+                <span className="tracking-wide">
+                  {lastRead
+                    ? `Continue ${lastRead.surahName} · ${lastRead.verseKey}`
+                    : 'Read Quran & Tafsir'}
+                </span>
+                <ArrowRight size={14} className="text-[var(--primary-emerald)] rtl:rotate-180" aria-hidden="true" />
+              </button>
+            )}
           </div>
         </div>
         
