@@ -19,6 +19,7 @@ import {
   type NavItemConfig,
 } from '../../lib/navConfig';
 import { trackNavEvent } from '../../lib/navAnalytics';
+import { useQuranReader } from '../../hooks/useQuranReader';
 
 interface NavDrawerContentProps {
   pathname: string;
@@ -48,11 +49,13 @@ export function NavDrawerContent({
   const { user, role, isPremium, logOut } = useAuth();
   const { locale, t, setLocale } = useAppLocale();
   const isAdmin = role === 'admin';
+  const quranReaderEnabled = useQuranReader();
 
   const groups = getVisibleDrawerGroups({
     isAdmin,
     referralsActive,
     isPremium,
+    quranReaderEnabled,
   });
 
   const premiumMeta = getPremiumExpiryMeta(

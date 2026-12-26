@@ -9,8 +9,10 @@ import {
   Crown,
   Shield,
   LogOut,
+  BookText,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { useQuranReader } from '../hooks/useQuranReader';
 import { useNavigate } from 'react-router-dom';
 
 interface TopNavProps {
@@ -36,6 +38,7 @@ export const TOP_NAV_TABS = [
  */
 export function TopNav({ currentTab, setCurrentTab }: TopNavProps) {
   const { role, logOut } = useAuth();
+  const quranReaderEnabled = useQuranReader();
   const navigate = useNavigate();
 
   return (
@@ -68,6 +71,27 @@ export function TopNav({ currentTab, setCurrentTab }: TopNavProps) {
             </button>
           );
         })}
+
+        {quranReaderEnabled && (
+          <button
+            type="button"
+            data-testid="topnav-read-quran-btn"
+            onClick={() => navigate('/dashboard/read')}
+            aria-current={currentTab === 'read' ? 'page' : undefined}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-2xl min-h-[44px] shrink-0 text-xs sm:text-sm font-medium transition-all duration-200 cursor-pointer ${
+              currentTab === 'read'
+                ? 'bg-[var(--bg-surface-raised)] text-[var(--accent-gold-text)] border border-[var(--accent-gold)]/55 shadow-[0_0_15px_rgba(212,175,55,0.2)] font-bold'
+                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-raised)]/60 border border-transparent'
+            }`}
+          >
+            <BookText
+              size={16}
+              className={currentTab === 'read' ? 'text-[var(--accent-gold-text)]' : 'text-[var(--text-muted)]'}
+              strokeWidth={currentTab === 'read' ? 2.4 : 1.7}
+            />
+            <span className="whitespace-nowrap tracking-wide">Read Quran</span>
+          </button>
+        )}
 
         {role === 'admin' && (
           <button

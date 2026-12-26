@@ -15,8 +15,10 @@ import {
   MoreHorizontal,
   X,
   ChevronRight,
+  BookText,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { useQuranReader } from '../hooks/useQuranReader';
 import { useNavigate } from 'react-router-dom';
 
 interface SidebarProps {
@@ -26,6 +28,7 @@ interface SidebarProps {
 
 export function Sidebar({ currentTab, setCurrentTab }: SidebarProps) {
   const { user, role, logOut } = useAuth();
+  const quranReaderEnabled = useQuranReader();
   const navigate = useNavigate();
 
   // Desktop sidebar items
@@ -35,6 +38,7 @@ export function Sidebar({ currentTab, setCurrentTab }: SidebarProps) {
     { id: 'hub', label: 'Focus Space', icon: Headphones },
     { id: 'reciters', label: 'Reciters', icon: Disc3 },
     { id: 'library', label: 'Surahs', icon: BookOpen },
+    ...(quranReaderEnabled ? [{ id: 'read', label: 'Read Quran', icon: BookText }] : []),
     { id: 'prayer-times', label: 'Prayer Times', icon: Clock },
     { id: 'qibla', label: 'Qibla', icon: Compass },
     { id: 'insights', label: 'Activity', icon: BarChart2 },
