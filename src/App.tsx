@@ -50,8 +50,10 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 import { AdhanSchedulerOverlay } from './components/AdhanSchedulerOverlay';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { useNavV2 } from './hooks/useNavV2';
+import { useQuranReader } from './hooks/useQuranReader';
 import { useKeyboardOpen } from './hooks/useKeyboardOpen';
 import { useAppLocale } from './lib/i18n';
+import { setActiveReaderUserScope } from './lib/quranReader';
 import {
   resolveRouteHeaderMeta,
   shouldHideBottomBar,
@@ -59,6 +61,29 @@ import {
   type NavItemConfig,
 } from './lib/navConfig';
 import { trackNavEvent } from './lib/navAnalytics';
+
+/** Keeps reader localStorage scope synced to the authenticated user (or guest when signed out). */
+function QuranReaderScopeBridge() {
+  const { user, loading } = useAuth();
+  useEffect(() => {
+    if (loading) return;
+    setActiveReaderUserScope(user?.uid ?? null);
+  }, [user?.uid, loading]);
+  return null;
+}
+
+/** Enforces the quran_reader_v1 feature flag / kill switch on direct URL navigation. */
+function QuranReaderRouteGuard({ children }: { children: React.ReactNode }) {
+  const { loading } = useAuth();
+  const quranReaderEnabled = useQuranReader();
+  if (loading) {
+    return <div className="py-24 flex items-center justify-center text-teal-500">Loading...</div>;
+  }
+  if (!quranReaderEnabled) {
+    return <Navigate to="/dashboard/library" replace />;
+  }
+  return <>{children}</>;
+}
 
 /** Captures ?ref=CODE across any landing route and attributes/retries pending codes after sign-in. */
 function ReferralCaptureBridge() {
@@ -472,10 +497,24 @@ function DashboardLayout({
             <Route path="qibla" element={<QiblaView />} />
             <Route path="hub" element={<HubView />} />
             <Route path="library" element={<SurahLibraryView />} />
-            <Route path="read" element={<Navigate to="read/1" replace />} />
-            <Route path="read/:surahId" element={<QuranReaderView />} />
+            <Route
+              path="read"
+              element={
+                <QuranReaderRouteGuard>
+                  <Navigate to="/dashboard/read/1" replace />
+                </QuranReaderRouteGuard>
+              }
+            />
+            <Route
+              path="read/:surahId"
+              element={
+                <QuranReaderRouteGuard>
+                  <QuranReaderView />
+                </QuranReaderRouteGuard>
+              }
+            />
             <Route path="downloads" element={<DownloadsView />} />
-            <Route path="offline" element={<Navigate to="downloads" replace />} />
+            <Route path="offline" element={<Navigate to="/dashboard/downloads" replace />} />
             <Route path="ambient" element={<AmbientStudioView />} />
             <Route path="help" element={<HelpView />} />
             <Route path="reciters" element={<RecitersHubView />} />
@@ -598,6 +637,7 @@ export default function App() {
     <AppErrorBoundary>
       <BrowserRouter>
         <AuthProvider>
+          <QuranReaderScopeBridge />
           <ReferralCaptureBridge />
           <PlayerProvider>
             <div className="flex flex-col min-h-screen relative selection:bg-teal-500/30 selection:text-teal-200">

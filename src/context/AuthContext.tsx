@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import { appApi, type AppUser } from '../lib/api';
+import { setActiveReaderUserScope } from '../lib/quranReader';
 import { isPremiumActive } from '../lib/offlineManager';
 
 interface AuthContextType {
@@ -65,6 +66,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       await appApi('/auth/logout', { method: 'POST' });
     } finally {
+      setActiveReaderUserScope(null);
       setUser(null);
     }
   };

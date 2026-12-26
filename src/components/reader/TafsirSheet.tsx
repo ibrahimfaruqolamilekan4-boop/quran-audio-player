@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import {
   X,
   BookOpen,
@@ -52,16 +52,40 @@ export function TafsirSheet({
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
+  const requestIdRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
   const selectedBook = TAFSIR_OPTIONS.find((opt) => opt.id === tafsirId) ?? TAFSIR_OPTIONS[0];
+  const activeVerseKey = verse?.verseKey ?? null;
 
   const loadTafsir = useCallback(async () => {
-    if (!verse) return;
-    setLoading(true);
+    abortControllerRef.current?.abort();
+
+    if (!activeVerseKey) {
+      setData(null);
+      setError(null);
+      setLoading(false);
+      return;
+    }
+
+    const requestId = ++requestIdRef.current;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    // Clear stale explanation immediately so old verse/book never flashes under new header
+    setData(null);
     setError(null);
+    setLoading(true);
+
     try {
-      const payload = await fetchVerseTafsir(verse.verseKey, tafsirId);
+      const payload = await fetchVerseTafsir(activeVerseKey, tafsirId, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || requestId !== requestIdRef.current) return;
       setData(payload);
     } catch (err) {
+      if (controller.signal.aborted || requestId !== requestIdRef.current) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       setData(null);
       setError(
         err instanceof Error
@@ -69,14 +93,18 @@ export function TafsirSheet({
           : 'Could not load tafsir explanation right now. Check your connection and try again.'
       );
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted && requestId === requestIdRef.current) {
+        setLoading(false);
+      }
     }
-  }, [verse, tafsirId]);
+  }, [activeVerseKey, tafsirId]);
 
   useEffect(() => {
-    if (!verse) return;
     void loadTafsir();
-  }, [verse, tafsirId, loadTafsir]);
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, [loadTafsir]);
 
   // Body scroll lock & Escape close
   useEffect(() => {
