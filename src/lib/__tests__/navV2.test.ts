@@ -100,6 +100,26 @@ describe('getVisibleDrawerGroups role & flag gating', () => {
     expect(ids).not.toContain('admin');
   });
 
+  it('gates Read Quran drawer button behind quranReaderEnabled', () => {
+    const offGroups = getVisibleDrawerGroups({
+      isAdmin: false,
+      referralsActive: false,
+      isPremium: false,
+      quranReaderEnabled: false,
+    });
+    const offListenIds = offGroups.find((g) => g.id === 'listen')!.items.map((i) => i.id);
+    expect(offListenIds).not.toContain('read');
+
+    const onGroups = getVisibleDrawerGroups({
+      isAdmin: false,
+      referralsActive: false,
+      isPremium: false,
+      quranReaderEnabled: true,
+    });
+    const onListenIds = onGroups.find((g) => g.id === 'listen')!.items.map((i) => i.id);
+    expect(onListenIds).toContain('read');
+  });
+
   it('shows both admin and community groups for admins even if referrals are off', () => {
     const groups = getVisibleDrawerGroups({
       isAdmin: true,

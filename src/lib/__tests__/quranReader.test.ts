@@ -9,10 +9,12 @@ import {
   stripHtmlInline,
   stripHtmlToParagraphs,
   shouldShowBismillah,
+  shouldSaveLastRead,
   toArabicIndicNumber,
   formatCopyVerseText,
   buildSurahVersesUrl,
   buildTafsirUrl,
+  fetchVerseTafsir,
   getReaderPreferences,
   saveReaderPreferences,
   DEFAULT_READER_PREFERENCES,
@@ -20,6 +22,10 @@ import {
   saveLastReadPosition,
   getReaderBookmarks,
   toggleReaderBookmark,
+  setActiveReaderUserScope,
+  getActiveReaderUserScope,
+  getScopedReaderKey,
+  clearReaderUserData,
 } from '../quranReader';
 import { resolveRouteHeaderMeta } from '../navConfig';
 import { NAV_TRANSLATIONS } from '../i18n';
@@ -106,9 +112,10 @@ describe('Quran Reader domain helpers & URLs', () => {
   });
 });
 
-describe('Reader persistence (prefs, last read, bookmarks)', () => {
+describe('Reader persistence (user-scoped prefs, last read, bookmarks)', () => {
   beforeEach(() => {
     localStorage.clear();
+    setActiveReaderUserScope(null);
   });
 
   it('saves and clamps reader preferences safely', () => {
@@ -154,15 +161,100 @@ describe('Reader persistence (prefs, last read, bookmarks)', () => {
     const afterRemove = toggleReaderBookmark(bm);
     expect(afterRemove).toHaveLength(0);
   });
+
+  it('isolates bookmarks, prefs, and last-read across accounts and logout (guest)', () => {
+    setActiveReaderUserScope('user-a');
+    expect(getActiveReaderUserScope()).toBe('user-a');
+    saveReaderPreferences({ ...DEFAULT_READER_PREFERENCES, showTransliteration: false });
+    saveLastReadPosition({
+      surahId: 36,
+      surahName: 'Ya-Sin',
+      surahArabic: 'يس',
+      verseNumber: 12,
+      verseKey: '36:12',
+    });
+    toggleReaderBookmark({
+      verseKey: '36:12',
+      surahId: 36,
+      surahName: 'Ya-Sin',
+      verseNumber: 12,
+      snippet: 'Indeed, it is We who bring the dead to life',
+    });
+
+    // Switch to User B -> sees zero data from User A
+    setActiveReaderUserScope('user-b');
+    expect(getReaderPreferences().showTransliteration).toBe(true);
+    expect(getLastReadPosition()).toBeNull();
+    expect(getReaderBookmarks()).toHaveLength(0);
+
+    // Log out (guest scope) -> sees zero data from User A or B
+    setActiveReaderUserScope(null);
+    expect(getActiveReaderUserScope()).toBe('guest');
+    expect(getLastReadPosition()).toBeNull();
+    expect(getReaderBookmarks()).toHaveLength(0);
+
+    // Switching back to User A preserves User A's isolated state
+    setActiveReaderUserScope('user-a');
+    expect(getLastReadPosition()?.verseKey).toBe('36:12');
+    expect(getReaderBookmarks()).toHaveLength(1);
+    expect(getScopedReaderKey('nooraya_reader_bookmarks_v1')).toBe('nooraya_reader_bookmarks_v1:user-a');
+
+    // clearReaderUserData removes both scoped and legacy unscoped keys
+    localStorage.setItem('nooraya_reader_bookmarks_v1', '[]');
+    clearReaderUserData('user-a');
+    expect(localStorage.getItem('nooraya_reader_bookmarks_v1')).toBeNull();
+    expect(getReaderBookmarks('user-a')).toHaveLength(0);
+  });
 });
 
-describe('Navigation integration for /dashboard/read/:surahId', () => {
-  it('shows Back arrow returning to Surah Library with localized Read Quran title', () => {
-    const meta = resolveRouteHeaderMeta('/dashboard/read/18');
-    expect(meta).toEqual({
+describe('Surah switch & Tafsir async race guards', () => {
+  it('only permits saving last-read when payload matches current surahId and translationId', () => {
+    const surah1Payload = {
+      surahId: 1,
+      translationId: 20,
+      verses: [
+        {
+          id: 1,
+          verseNumber: 1,
+          verseKey: '1:1',
+          textUthmani: 'بِسْمِ ٱللَّهِ',
+          transliteration: 'Bismi Allahi',
+          translation: 'In the name of Allah',
+          juzNumber: 1,
+          pageNumber: 1,
+        },
+      ],
+      fetchedAt: Date.now(),
+    };
+
+    expect(shouldSaveLastRead(null, 1, 20)).toBe(false);
+    expect(shouldSaveLastRead(surah1Payload, 1, 20)).toBe(true);
+    // Switching surah while previous payload is still in memory
+    expect(shouldSaveLastRead(surah1Payload, 18, 20)).toBe(false);
+    // Switching translation while previous payload is still in memory
+    expect(shouldSaveLastRead(surah1Payload, 1, 85)).toBe(false);
+  });
+
+  it('aborts superseded tafsir requests cleanly when signal is already aborted', async () => {
+    const controller = new AbortController();
+    controller.abort(new DOMException('Superseded', 'AbortError'));
+    await expect(
+      fetchVerseTafsir('99:99', 169, { signal: controller.signal })
+    ).rejects.toThrow();
+  });
+});
+
+describe('Navigation integration for /dashboard/read & /dashboard/read/:surahId', () => {
+  it('treats /dashboard/read as a main screen and /dashboard/read/:surahId as a sub-page returning to it', () => {
+    expect(resolveRouteHeaderMeta('/dashboard/read')).toEqual({
+      titleKey: 'reader',
+      isSubPage: false,
+      parentPath: '/dashboard/home',
+    });
+    expect(resolveRouteHeaderMeta('/dashboard/read/18')).toEqual({
       titleKey: 'reader',
       isSubPage: true,
-      parentPath: '/dashboard/library',
+      parentPath: '/dashboard/read',
     });
     expect(NAV_TRANSLATIONS.en.items.reader).toBeTruthy();
     expect(NAV_TRANSLATIONS.ar.items.reader).toBeTruthy();

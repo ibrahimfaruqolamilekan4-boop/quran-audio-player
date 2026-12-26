@@ -13,6 +13,7 @@ import {
   Settings,
   Disc3,
   Waves,
+  BookText,
   Clock,
   Compass,
   Sun,
@@ -46,6 +47,8 @@ export interface NavItemConfig {
   adminOnly?: boolean;
   /** Show only when referral program is enabled (or admin preview) */
   requiresReferrals?: boolean;
+  /** Show only when Quran Reader v1 flag is enabled */
+  requiresQuranReader?: boolean;
   /** Optional subtle tag indicating a Premium-gated feature (no dark patterns) */
   premiumTag?: boolean;
   /** Sub-page flag: shows Back arrow instead of Menu button in the header */
@@ -65,6 +68,7 @@ export interface NavVisibilityContext {
   isAdmin: boolean;
   referralsActive: boolean;
   isPremium: boolean;
+  quranReaderEnabled?: boolean;
 }
 
 /**
@@ -110,6 +114,14 @@ export const DRAWER_NAV_GROUPS: readonly NavGroupConfig[] = [
     id: 'listen',
     labelKey: 'listen',
     items: [
+      {
+        id: 'read',
+        labelKey: 'reader',
+        path: '/dashboard/read',
+        icon: BookText,
+        matchPrefixes: ['/dashboard/read'],
+        requiresQuranReader: true,
+      },
       {
         id: 'reciters',
         labelKey: 'reciters',
@@ -301,6 +313,7 @@ export function getVisibleDrawerGroups(ctx: NavVisibilityContext): NavGroupConfi
     const visibleItems = group.items.filter((item) => {
       if (item.adminOnly && !ctx.isAdmin) return false;
       if (item.requiresReferrals && !ctx.referralsActive && !ctx.isAdmin) return false;
+      if (item.requiresQuranReader && !ctx.quranReaderEnabled) return false;
       return true;
     });
     if (visibleItems.length > 0) {
@@ -361,8 +374,11 @@ export function resolveRouteHeaderMeta(
   if (pathname.startsWith('/dashboard/player')) {
     return { titleKey: 'player', isSubPage: true, parentPath: '/dashboard/home' };
   }
-  if (pathname.startsWith('/dashboard/read')) {
-    return { titleKey: 'reader', isSubPage: true, parentPath: '/dashboard/library' };
+  if (pathname === '/dashboard/read' || pathname === '/dashboard/read/') {
+    return { titleKey: 'reader', isSubPage: false, parentPath: '/dashboard/home' };
+  }
+  if (pathname.startsWith('/dashboard/read/')) {
+    return { titleKey: 'reader', isSubPage: true, parentPath: '/dashboard/read' };
   }
 
   for (const item of PRIMARY_BOTTOM_NAV_ITEMS) {

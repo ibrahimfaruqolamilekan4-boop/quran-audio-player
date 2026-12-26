@@ -1,5 +1,5 @@
-import React, { useEffect, useState, useCallback, useMemo } from 'react';
-import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
+import React, { useEffect, useState, useCallback, useMemo, useRef } from 'react';
+import { useParams, useNavigate, useSearchParams, Navigate } from 'react-router-dom';
 import {
   BookOpen,
   Play,
@@ -14,10 +14,13 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { usePlayer } from '../context/PlayerContext';
+import { useAuth } from '../context/AuthContext';
+import { useQuranReader } from '../hooks/useQuranReader';
 import {
   TRANSLATION_OPTIONS,
   fetchSurahForReader,
   shouldShowBismillah,
+  shouldSaveLastRead,
   toArabicIndicNumber,
   formatCopyVerseText,
   getReaderPreferences,
@@ -34,6 +37,8 @@ import { TafsirSheet } from '../components/reader/TafsirSheet';
 import { ReaderSettingsSheet } from '../components/reader/ReaderSettingsSheet';
 
 export function QuranReaderView() {
+  const quranReaderEnabled = useQuranReader();
+  const { loading: authLoading } = useAuth();
   const { surahId: surahIdParam } = useParams<{ surahId: string }>();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
@@ -75,13 +80,41 @@ export function QuranReaderView() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [bookmarks, setBookmarks] = useState<ReaderBookmark[]>(() => getReaderBookmarks());
 
+  const surahReqIdRef = useRef(0);
+  const surahAbortRef = useRef<AbortController | null>(null);
+
+  // Sync user-scoped prefs and bookmarks if account switches or logs out
+  useEffect(() => {
+    const syncPrefs = () => setPrefs(getReaderPreferences());
+    const syncBookmarks = () => setBookmarks(getReaderBookmarks());
+    window.addEventListener('nooraya-reader-prefs-changed', syncPrefs);
+    window.addEventListener('nooraya-reader-bookmarks-changed', syncBookmarks);
+    return () => {
+      window.removeEventListener('nooraya-reader-prefs-changed', syncPrefs);
+      window.removeEventListener('nooraya-reader-bookmarks-changed', syncBookmarks);
+    };
+  }, []);
+
   const loadSurah = useCallback(async () => {
-    setLoading(true);
+    if (!quranReaderEnabled) return;
+    surahAbortRef.current?.abort();
+    const requestId = ++surahReqIdRef.current;
+    const controller = new AbortController();
+    surahAbortRef.current = controller;
+
+    // Clear stale surah payload immediately so effects never pair new surahId with old verses
+    setPayload(null);
     setError(null);
+    setLoading(true);
     try {
-      const data = await fetchSurahForReader(surahId, prefs.translationId);
+      const data = await fetchSurahForReader(surahId, prefs.translationId, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || requestId !== surahReqIdRef.current) return;
       setPayload(data);
     } catch (err) {
+      if (controller.signal.aborted || requestId !== surahReqIdRef.current) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       setPayload(null);
       setError(
         err instanceof Error
@@ -89,12 +122,17 @@ export function QuranReaderView() {
           : 'Unable to load this surah right now. Please check your connection and try again.'
       );
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted && requestId === surahReqIdRef.current) {
+        setLoading(false);
+      }
     }
-  }, [surahId, prefs.translationId]);
+  }, [quranReaderEnabled, surahId, prefs.translationId]);
 
   useEffect(() => {
     void loadSurah();
+    return () => {
+      surahAbortRef.current?.abort();
+    };
   }, [loadSurah]);
 
   // Reset tafsir sheet when switching surah
@@ -102,9 +140,9 @@ export function QuranReaderView() {
     setTafsirVerse(null);
   }, [surahId]);
 
-  // Scroll to ?ayah= target once verses load
+  // Scroll to ?ayah= target once matching surah verses load
   useEffect(() => {
-    if (!payload || !targetAyahParam) return;
+    if (!shouldSaveLastRead(payload, surahId, prefs.translationId) || !targetAyahParam) return;
     const timer = window.setTimeout(() => {
       const el = document.getElementById(`ayah-${surahId}-${targetAyahParam}`);
       if (el) {
@@ -112,11 +150,12 @@ export function QuranReaderView() {
       }
     }, 120);
     return () => window.clearTimeout(timer);
-  }, [payload, surahId, targetAyahParam]);
+  }, [payload, surahId, prefs.translationId, targetAyahParam]);
 
-  // Record opening surah as last read when loaded
+  // Record opening surah as last read ONLY when payload matches current surahId & translationId
   useEffect(() => {
-    if (!payload || payload.verses.length === 0) return;
+    if (!quranReaderEnabled) return;
+    if (!shouldSaveLastRead(payload, surahId, prefs.translationId)) return;
     const initialVerse = targetAyahParam
       ? payload.verses.find((v) => v.verseNumber === targetAyahParam) || payload.verses[0]
       : payload.verses[0];
@@ -127,7 +166,7 @@ export function QuranReaderView() {
       verseNumber: initialVerse.verseNumber,
       verseKey: initialVerse.verseKey,
     });
-  }, [payload, surahId, surahName, surahArabic, targetAyahParam]);
+  }, [quranReaderEnabled, payload, surahId, prefs.translationId, surahName, surahArabic, targetAyahParam]);
 
   const updatePrefs = useCallback((patch: Partial<ReaderPreferences>) => {
     setPrefs((prev) => {
@@ -197,6 +236,10 @@ export function QuranReaderView() {
     : -1;
 
   const translationMeta = TRANSLATION_OPTIONS.find((o) => o.id === prefs.translationId);
+
+  if (!authLoading && !quranReaderEnabled) {
+    return <Navigate to="/dashboard/library" replace />;
+  }
 
   return (
     <div className="max-w-3xl mx-auto pb-16 space-y-6" data-testid="quran-reader-view">

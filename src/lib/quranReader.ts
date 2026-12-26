@@ -109,11 +109,106 @@ export const DEFAULT_READER_PREFERENCES: ReaderPreferences = {
 const PREFS_KEY = 'nooraya_reader_prefs_v1';
 const LAST_READ_KEY = 'nooraya_reader_last_read_v1';
 const BOOKMARKS_KEY = 'nooraya_reader_bookmarks_v1';
+const DEFAULT_USER_SCOPE = 'guest';
+
+let activeUserScope = DEFAULT_USER_SCOPE;
+
+function normalizeUserScope(userId?: string | null): string {
+  const raw = (userId || '').trim().toLowerCase();
+  if (!raw) return DEFAULT_USER_SCOPE;
+  const sanitized = raw.replace(/[^a-z0-9_-]/g, '_').slice(0, 96);
+  return sanitized || DEFAULT_USER_SCOPE;
+}
+
+export function getScopedReaderKey(baseKey: string, userScope?: string | null): string {
+  const scope = userScope !== undefined ? normalizeUserScope(userScope) : activeUserScope;
+  return `${baseKey}:${scope}`;
+}
+
+export function getActiveReaderUserScope(): string {
+  return activeUserScope;
+}
+
+function dispatchReaderStateRefresh(): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent('nooraya-reader-prefs-changed', { detail: getReaderPreferences() }));
+  window.dispatchEvent(new CustomEvent('nooraya-reader-last-read-changed', { detail: getLastReadPosition() }));
+  window.dispatchEvent(new CustomEvent('nooraya-reader-bookmarks-changed', { detail: getReaderBookmarks() }));
+}
+
+export function setActiveReaderUserScope(userId?: string | null): string {
+  const nextScope = normalizeUserScope(userId);
+  if (nextScope !== activeUserScope) {
+    activeUserScope = nextScope;
+    dispatchReaderStateRefresh();
+  }
+  return activeUserScope;
+}
+
+export function clearReaderUserData(userId?: string | null): void {
+  if (typeof window === 'undefined') return;
+  const scope = userId !== undefined ? normalizeUserScope(userId) : activeUserScope;
+  try {
+    // Also remove any legacy unscoped keys so shared devices never leak older data
+    localStorage.removeItem(PREFS_KEY);
+    localStorage.removeItem(LAST_READ_KEY);
+    localStorage.removeItem(BOOKMARKS_KEY);
+    localStorage.removeItem(getScopedReaderKey(PREFS_KEY, scope));
+    localStorage.removeItem(getScopedReaderKey(LAST_READ_KEY, scope));
+    localStorage.removeItem(getScopedReaderKey(BOOKMARKS_KEY, scope));
+  } catch {}
+  dispatchReaderStateRefresh();
+}
+
+export function shouldSaveLastRead(
+  payload: ReaderSurahPayload | null,
+  surahId: number,
+  translationId: number
+): payload is ReaderSurahPayload {
+  return Boolean(
+    payload &&
+      payload.verses.length > 0 &&
+      payload.surahId === surahId &&
+      payload.translationId === translationId
+  );
+}
 
 const readerStore = localforage.createInstance({
   name: 'nooraya_quran_reader',
   storeName: 'v1',
 });
+
+function createCombinedAbortSignal(
+  externalSignal?: AbortSignal,
+  timeoutMs = 15000
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const timeoutId = globalThis.setTimeout(() => {
+    controller.abort(new DOMException('Request timed out', 'TimeoutError'));
+  }, timeoutMs);
+
+  const onExternalAbort = () => {
+    controller.abort(externalSignal?.reason ?? new DOMException('Aborted', 'AbortError'));
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      onExternalAbort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      globalThis.clearTimeout(timeoutId);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    },
+  };
+}
 
 // ---------------- Safe HTML Sanitization ----------------
 
@@ -223,7 +318,8 @@ export function buildTafsirUrl(tafsirId: number, verseKey: string): string {
 
 export async function fetchSurahForReader(
   surahId: number,
-  translationId: number = DEFAULT_READER_PREFERENCES.translationId
+  translationId: number = DEFAULT_READER_PREFERENCES.translationId,
+  options: { signal?: AbortSignal } = {}
 ): Promise<ReaderSurahPayload> {
   if (!Number.isInteger(surahId) || surahId < 1 || surahId > 114) {
     throw new Error('Invalid surah number.');
@@ -233,23 +329,32 @@ export async function fetchSurahForReader(
   // Return cached copy immediately if available
   try {
     const cached = await readerStore.getItem<ReaderSurahPayload>(cacheKey);
+    if (options.signal?.aborted) {
+      throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
+    }
     if (cached && Array.isArray(cached.verses) && cached.verses.length > 0) {
       return { ...cached, fromCache: true };
     }
-  } catch {}
+  } catch (err) {
+    if (options.signal?.aborted) throw err;
+  }
 
   const allVerses: ReaderVerse[] = [];
   let page = 1;
   let totalPages = 1;
 
   do {
-    const res = await fetch(buildSurahVersesUrl(surahId, translationId, page), {
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!res.ok) {
-      throw new Error(`Unable to load Surah ${surahId} (${res.status}).`);
+    const { signal, cleanup } = createCombinedAbortSignal(options.signal, 15000);
+    let data: any;
+    try {
+      const res = await fetch(buildSurahVersesUrl(surahId, translationId, page), { signal });
+      if (!res.ok) {
+        throw new Error(`Unable to load Surah ${surahId} (${res.status}).`);
+      }
+      data = await res.json();
+    } finally {
+      cleanup();
     }
-    const data = await res.json();
     const rawVerses: any[] = Array.isArray(data?.verses) ? data.verses : [];
 
     for (const v of rawVerses) {
@@ -290,24 +395,35 @@ export async function fetchSurahForReader(
 
 export async function fetchVerseTafsir(
   verseKey: string,
-  tafsirId: number = DEFAULT_READER_PREFERENCES.tafsirId
+  tafsirId: number = DEFAULT_READER_PREFERENCES.tafsirId,
+  options: { signal?: AbortSignal } = {}
 ): Promise<ReaderTafsirPayload> {
   const cacheKey = `tafsir_${tafsirId}_${verseKey}`;
 
   try {
     const cached = await readerStore.getItem<ReaderTafsirPayload>(cacheKey);
+    if (options.signal?.aborted) {
+      throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
+    }
     if (cached && Array.isArray(cached.paragraphs) && cached.paragraphs.length > 0) {
       return { ...cached, fromCache: true };
     }
-  } catch {}
-
-  const res = await fetch(buildTafsirUrl(tafsirId, verseKey), {
-    signal: AbortSignal.timeout(15000),
-  });
-  if (!res.ok) {
-    throw new Error(`Unable to load tafsir for ${verseKey} (${res.status}).`);
+  } catch (err) {
+    if (options.signal?.aborted) throw err;
   }
-  const data = await res.json();
+
+  const { signal, cleanup } = createCombinedAbortSignal(options.signal, 15000);
+  let data: any;
+  try {
+    const res = await fetch(buildTafsirUrl(tafsirId, verseKey), { signal });
+    if (!res.ok) {
+      throw new Error(`Unable to load tafsir for ${verseKey} (${res.status}).`);
+    }
+    data = await res.json();
+  } finally {
+    cleanup();
+  }
+
   const tafsir = data?.tafsir;
   const paragraphs = stripHtmlToParagraphs(tafsir?.text);
   const meta = TAFSIR_OPTIONS.find((opt) => opt.id === tafsirId);
@@ -328,12 +444,12 @@ export async function fetchVerseTafsir(
   return payload;
 }
 
-// ---------------- Local Persistence (Prefs, Last Read, Bookmarks) ----------------
+// ---------------- User-Scoped Local Persistence (Prefs, Last Read, Bookmarks) ----------------
 
-export function getReaderPreferences(): ReaderPreferences {
+export function getReaderPreferences(userScope?: string | null): ReaderPreferences {
   if (typeof window === 'undefined') return { ...DEFAULT_READER_PREFERENCES };
   try {
-    const raw = localStorage.getItem(PREFS_KEY);
+    const raw = localStorage.getItem(getScopedReaderKey(PREFS_KEY, userScope));
     if (!raw) return { ...DEFAULT_READER_PREFERENCES };
     const parsed = JSON.parse(raw);
     return {
@@ -367,18 +483,18 @@ export function getReaderPreferences(): ReaderPreferences {
   }
 }
 
-export function saveReaderPreferences(prefs: ReaderPreferences): void {
+export function saveReaderPreferences(prefs: ReaderPreferences, userScope?: string | null): void {
   if (typeof window === 'undefined') return;
   try {
-    localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+    localStorage.setItem(getScopedReaderKey(PREFS_KEY, userScope), JSON.stringify(prefs));
     window.dispatchEvent(new CustomEvent('nooraya-reader-prefs-changed', { detail: prefs }));
   } catch {}
 }
 
-export function getLastReadPosition(): LastReadPosition | null {
+export function getLastReadPosition(userScope?: string | null): LastReadPosition | null {
   if (typeof window === 'undefined') return null;
   try {
-    const raw = localStorage.getItem(LAST_READ_KEY);
+    const raw = localStorage.getItem(getScopedReaderKey(LAST_READ_KEY, userScope));
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed.surahId !== 'number' || typeof parsed.verseNumber !== 'number') {
@@ -390,19 +506,22 @@ export function getLastReadPosition(): LastReadPosition | null {
   }
 }
 
-export function saveLastReadPosition(pos: Omit<LastReadPosition, 'updatedAt'>): void {
+export function saveLastReadPosition(
+  pos: Omit<LastReadPosition, 'updatedAt'>,
+  userScope?: string | null
+): void {
   if (typeof window === 'undefined') return;
   const entry: LastReadPosition = { ...pos, updatedAt: Date.now() };
   try {
-    localStorage.setItem(LAST_READ_KEY, JSON.stringify(entry));
+    localStorage.setItem(getScopedReaderKey(LAST_READ_KEY, userScope), JSON.stringify(entry));
     window.dispatchEvent(new CustomEvent('nooraya-reader-last-read-changed', { detail: entry }));
   } catch {}
 }
 
-export function getReaderBookmarks(): ReaderBookmark[] {
+export function getReaderBookmarks(userScope?: string | null): ReaderBookmark[] {
   if (typeof window === 'undefined') return [];
   try {
-    const raw = localStorage.getItem(BOOKMARKS_KEY);
+    const raw = localStorage.getItem(getScopedReaderKey(BOOKMARKS_KEY, userScope));
     const parsed = raw ? JSON.parse(raw) : [];
     return Array.isArray(parsed) ? parsed : [];
   } catch {
@@ -410,8 +529,11 @@ export function getReaderBookmarks(): ReaderBookmark[] {
   }
 }
 
-export function toggleReaderBookmark(bookmark: Omit<ReaderBookmark, 'savedAt'>): ReaderBookmark[] {
-  const existing = getReaderBookmarks();
+export function toggleReaderBookmark(
+  bookmark: Omit<ReaderBookmark, 'savedAt'>,
+  userScope?: string | null
+): ReaderBookmark[] {
+  const existing = getReaderBookmarks(userScope);
   const idx = existing.findIndex((b) => b.verseKey === bookmark.verseKey);
   const next =
     idx >= 0
@@ -419,7 +541,7 @@ export function toggleReaderBookmark(bookmark: Omit<ReaderBookmark, 'savedAt'>):
       : [{ ...bookmark, savedAt: Date.now() }, ...existing].slice(0, 100);
   if (typeof window !== 'undefined') {
     try {
-      localStorage.setItem(BOOKMARKS_KEY, JSON.stringify(next));
+      localStorage.setItem(getScopedReaderKey(BOOKMARKS_KEY, userScope), JSON.stringify(next));
       window.dispatchEvent(new CustomEvent('nooraya-reader-bookmarks-changed', { detail: next }));
     } catch {}
   }

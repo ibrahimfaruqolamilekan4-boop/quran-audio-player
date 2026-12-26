@@ -79,7 +79,7 @@ export function HomeView() {
                   navigate(
                     lastRead
                       ? `/dashboard/read/${lastRead.surahId}?ayah=${lastRead.verseNumber}`
-                      : '/dashboard/read/1'
+                      : '/dashboard/read'
                   )
                 }
                 className="inline-flex items-center gap-2.5 px-4 py-2.5 rounded-2xl bg-[var(--bg-surface)] hover:bg-[var(--primary-subtle)] text-[var(--text-primary)] border border-[var(--primary-emerald)]/35 text-sm font-medium transition-colors cursor-pointer group"
