@@ -30,6 +30,8 @@ export interface FeatureFlagsState {
   referralsEnabled: boolean;
   /** Navigation v2: Unified top-left drawer + 4-tab bottom bar + desktop sidebar (default OFF; admin override) */
   navV2: boolean;
+  /** Quran Reader v1: Arabic Uthmani + Transliteration + Translation + Scholarly Tafsir (default OFF; admin override) */
+  quranReaderV1: boolean;
 }
 
 export interface FeatureFlagMetadata {
@@ -153,6 +155,17 @@ export const FEATURE_FLAG_CATALOG: FeatureFlagMetadata[] = [
     rollbackPlan:
       'Toggle off `navV2` in /diag (kill switch) or revert the feat/nav-v2 branch. Legacy TopNav and Sidebar remain intact underneath with zero route changes.',
   },
+  {
+    key: 'quranReaderV1',
+    label: 'Quran Reader & Tafsir (quran_reader_v1)',
+    phase: 'Reader v1',
+    description:
+      'Enables the in-app Quran Reader (/dashboard/read/:surahId) with Uthmani Arabic, transliteration, English translation, scholarly Tafsir sheet, offline IndexedDB caching, bookmarks, and Continue Reading.',
+    rolloutPercentage: 0,
+    defaultEnabled: false,
+    rollbackPlan:
+      'Toggle off `quranReaderV1` in /diag (kill switch). Existing audio playback, downloads, and Surah Library rows remain unaffected.',
+  },
 ];
 
 const STORAGE_KEY = 'nooraya_feature_flags_v1';
@@ -169,6 +182,7 @@ const DEFAULT_FLAGS: FeatureFlagsState = {
   nativeOfflineAdhanEngine: true,
   referralsEnabled: false,
   navV2: false,
+  quranReaderV1: false,
 };
 
 /**

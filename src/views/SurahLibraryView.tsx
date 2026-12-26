@@ -2,9 +2,10 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { usePlayer } from '../context/PlayerContext';
 import { useAuth } from '../context/AuthContext';
-import { Search, Play, Pause, AlignLeft, CheckCircle2, Sparkles, WifiOff, Disc3, ChevronRight } from 'lucide-react';
+import { Search, Play, Pause, AlignLeft, CheckCircle2, Sparkles, WifiOff, Disc3, ChevronRight, BookOpen } from 'lucide-react';
 import { useAppLocale } from '../lib/i18n';
 import { trackNavEvent } from '../lib/navAnalytics';
+import { useQuranReader } from '../hooks/useQuranReader';
 import { isSurahDownloaded } from '../lib/offlineManager';
 import { isSurahAvailable } from '../lib/audio';
 import { SurahDownloadButton } from '../components/SurahDownloadButton';
@@ -14,6 +15,7 @@ import type { Chapter } from '../types';
 export function SurahLibraryView() {
   const navigate = useNavigate();
   const { t } = useAppLocale();
+  const quranReaderEnabled = useQuranReader();
   const { chapters, playChapter, currentChapter, currentReciter, allReciters, isPlaying, togglePlayPause } = usePlayer();
   const { user, isPremium } = useAuth();
   const [search, setSearch] = useState('');
@@ -282,11 +284,28 @@ export function SurahLibraryView() {
                   </div>
                 </div>
 
-                {/* Arabic Name & Action */}
-                <div className="flex items-center gap-4 shrink-0 pl-2">
+                {/* Arabic Name & Actions */}
+                <div className="flex items-center gap-2 sm:gap-3 shrink-0 ps-2">
                   <span className={`text-2xl sm:text-3xl font-arabic leading-relaxed ${!isRecorded ? 'text-[var(--text-muted)]' : 'text-[var(--primary-emerald)]'}`}>
                     {chapter.name_arabic}
                   </span>
+
+                  {quranReaderEnabled && (
+                    <button
+                      type="button"
+                      data-testid={`surah-read-btn-${chapter.id}`}
+                      aria-label={`Read Surah ${chapter.name_simple} with transliteration and tafsir`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        trackNavEvent('nav_item_tap', { itemId: 'reader', source: 'chip' });
+                        navigate(`/dashboard/read/${chapter.id}`);
+                      }}
+                      className="inline-flex items-center gap-1.5 min-h-[40px] px-3 rounded-xl bg-[var(--bg-surface-raised)] hover:bg-[var(--primary-subtle)] border border-[var(--border-color-highlight)] hover:border-[var(--primary-emerald)]/40 text-xs font-medium text-[var(--text-primary)] hover:text-[var(--primary-emerald)] transition-colors cursor-pointer"
+                    >
+                      <BookOpen size={14} aria-hidden="true" />
+                      <span className="hidden sm:inline">Read</span>
+                    </button>
+                  )}
 
                   {/* Download Action Button */}
                   {activeReciter && isRecorded && (

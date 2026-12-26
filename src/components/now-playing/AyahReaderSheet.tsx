@@ -8,6 +8,7 @@ interface AyahReaderSheetProps {
   onClose: () => void;
   chapter: Chapter | null;
   reciter: Reciter | null;
+  onOpenFullReader?: () => void;
 }
 
 export function AyahReaderSheet({
@@ -15,6 +16,7 @@ export function AyahReaderSheet({
   onClose,
   chapter,
   reciter,
+  onOpenFullReader,
 }: AyahReaderSheetProps) {
   if (!isOpen || !chapter) return null;
 
@@ -49,7 +51,18 @@ export function AyahReaderSheet({
           <p className="text-sm text-slate-300 font-light italic max-w-md mx-auto">
             In the name of Allah, the Entirely Merciful, the Especially Merciful.
           </p>
-          <p className="text-xs text-slate-500 pt-4">
+          {onOpenFullReader && (
+            <button
+              type="button"
+              data-testid="player-open-reader-btn"
+              onClick={onOpenFullReader}
+              className="inline-flex items-center gap-2 min-h-[44px] px-5 rounded-xl bg-[#D4AF37] hover:bg-[#E2C04B] text-[#06150F] text-sm font-semibold transition-colors cursor-pointer"
+            >
+              <BookOpen size={16} aria-hidden="true" />
+              <span>Read Full Surah &amp; Tafsir</span>
+            </button>
+          )}
+          <p className="text-xs text-slate-500 pt-2">
             Recited by {reciter?.name} ({reciter?.style})
           </p>
         </div>
