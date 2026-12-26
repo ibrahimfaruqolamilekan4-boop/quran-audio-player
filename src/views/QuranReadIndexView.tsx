@@ -10,6 +10,9 @@ import {
   type ReaderBookmark,
 } from '../lib/quranReader';
 
+import type { Chapter } from '../types';
+
+type ChapterWithMeta = Chapter & { revelation_place?: string };
 type ReadFilter = 'all' | 'makkah' | 'madinah' | 'bookmarks';
 
 /**
@@ -38,7 +41,13 @@ export function QuranReadIndexView() {
   }, []);
 
   // Always show all 114 surahs instantly (API chapters when loaded, bundled ALL_SURAHS fallback)
-  const allSurahs = chapters.length >= 114 ? chapters : ALL_SURAHS;
+  const allSurahs: ChapterWithMeta[] = chapters.length >= 114 ? chapters : ALL_SURAHS;
+  const hasRevelationMeta = useMemo(
+    () => allSurahs.some((ch) => ch.revelation_place === 'makkah' || ch.revelation_place === 'madinah'),
+    [allSurahs]
+  );
+  const effectiveFilter: ReadFilter =
+    !hasRevelationMeta && (filter === 'makkah' || filter === 'madinah') ? 'all' : filter;
 
   const bookmarkedSurahIds = useMemo(
     () => new Set(bookmarks.map((bm) => bm.surahId)),
@@ -48,9 +57,9 @@ export function QuranReadIndexView() {
   const filteredSurahs = useMemo(() => {
     const q = search.trim().toLowerCase();
     return allSurahs.filter((ch) => {
-      if (filter === 'makkah' && ch.revelation_place !== 'makkah') return false;
-      if (filter === 'madinah' && ch.revelation_place !== 'madinah') return false;
-      if (filter === 'bookmarks' && !bookmarkedSurahIds.has(ch.id)) return false;
+      if (effectiveFilter === 'makkah' && ch.revelation_place !== 'makkah') return false;
+      if (effectiveFilter === 'madinah' && ch.revelation_place !== 'madinah') return false;
+      if (effectiveFilter === 'bookmarks' && !bookmarkedSurahIds.has(ch.id)) return false;
 
       if (!q) return true;
       return (
@@ -60,7 +69,7 @@ export function QuranReadIndexView() {
         String(ch.id) === q
       );
     });
-  }, [allSurahs, search, filter, bookmarkedSurahIds]);
+  }, [allSurahs, search, effectiveFilter, bookmarkedSurahIds]);
 
   return (
     <div className="max-w-5xl mx-auto pb-16 space-y-6" data-testid="quran-read-index-view">
@@ -127,12 +136,16 @@ export function QuranReadIndexView() {
             {(
               [
                 ['all', `All (${allSurahs.length})`],
-                ['makkah', 'Meccan'],
-                ['madinah', 'Medinan'],
+                ...(hasRevelationMeta
+                  ? ([
+                      ['makkah', 'Meccan'],
+                      ['madinah', 'Medinan'],
+                    ] as Array<[ReadFilter, string]>)
+                  : []),
                 ['bookmarks', `Saved (${bookmarks.length})`],
               ] as Array<[ReadFilter, string]>
             ).map(([id, label]) => {
-              const active = filter === id;
+              const active = effectiveFilter === id;
               return (
                 <button
                   key={id}
@@ -153,7 +166,7 @@ export function QuranReadIndexView() {
       </header>
 
       {/* Saved Bookmarks Quick List when Saved filter is selected */}
-      {filter === 'bookmarks' && bookmarks.length > 0 && (
+      {effectiveFilter === 'bookmarks' && bookmarks.length > 0 && (
         <section className="space-y-2.5">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)] flex items-center gap-1.5 px-1">
             <Bookmark size={13} className="text-[#D4AF37]" /> Saved Verses
@@ -232,8 +245,12 @@ export function QuranReadIndexView() {
                 </div>
                 <div className="flex items-center gap-2.5 text-xs text-[var(--text-muted)] truncate">
                   <span className="truncate">{chapter.translated_name.name}</span>
-                  <span>·</span>
-                  <span className="capitalize shrink-0">{chapter.revelation_place}</span>
+                  {chapter.revelation_place && (
+                    <>
+                      <span>·</span>
+                      <span className="capitalize shrink-0">{chapter.revelation_place}</span>
+                    </>
+                  )}
                   <span>·</span>
                   <span className="inline-flex items-center gap-1 shrink-0">
                     <AlignLeft size={12} aria-hidden="true" />
@@ -262,7 +279,7 @@ export function QuranReadIndexView() {
               No surahs match your search
             </h3>
             <p className="text-xs text-[var(--text-muted)]">
-              {filter === 'bookmarks'
+              {effectiveFilter === 'bookmarks'
                 ? 'Bookmark any verse inside the reader and it will appear here.'
                 : 'Try searching by surah name, meaning, or number from 1 to 114.'}
             </p>
