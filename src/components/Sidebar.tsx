@@ -34,6 +34,7 @@ export function Sidebar({ currentTab, setCurrentTab }: SidebarProps) {
   // Desktop sidebar items
   const desktopTabs = [
     { id: 'home', label: 'Explore', icon: Sparkles },
+    { id: 'read', label: 'Read Quran', icon: BookOpen },
     { id: 'azkar', label: 'Daily Azkar', icon: Sun },
     { id: 'hub', label: 'Focus Space', icon: Headphones },
     { id: 'reciters', label: 'Reciters', icon: Disc3 },

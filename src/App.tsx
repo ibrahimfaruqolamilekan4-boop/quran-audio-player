@@ -19,6 +19,7 @@ import { AdminView } from './views/AdminView';
 import { useAuth } from './context/AuthContext';
 import { HubView } from './views/HubView';
 import { SurahLibraryView } from './views/SurahLibraryView';
+import { QuranReaderView } from './views/read/QuranReaderView';
 import { RecitersHubView } from './views/RecitersHubView';
 import { InsightsView } from './views/InsightsView';
 import { SettingsView } from './views/SettingsView';
@@ -497,6 +498,7 @@ function DashboardLayout({
             <Route path="prayer-times" element={<PrayerTimesView />} />
             <Route path="qibla" element={<QiblaView />} />
             <Route path="hub" element={<HubView />} />
+            <Route path="read" element={<QuranReaderView />} />
             <Route path="library" element={<SurahLibraryView />} />
             <Route
               path="read"
